@@ -1,0 +1,31 @@
+[project]
+name = "mjcad"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Artur Galstyan", email = "63471891+Artur-Galstyan@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "bd-warehouse>=0.3.0",
+    "build123d>=0.14.0",
+    "claude-agent-sdk>=0.2.193",
+    "coacd>=1.0.14",
+    "mcp>=2.3.0",
+    "py-gearworks>=0.0.25",
+    "typed-mujoco>=4.1.0.0",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+mjcad = "mjcad:main"
+
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "cadquery-ocp-stubs>=8.0.1.1.0",
+]

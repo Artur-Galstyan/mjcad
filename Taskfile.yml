@@ -1,0 +1,6 @@
+version: "3"
+
+tasks:
+  dev:
+    dir: mjcad_tauri
+    cmd: bun run tauri dev

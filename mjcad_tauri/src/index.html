@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="styles.css" />
+    <title>mjcad</title>
+    <script type="module" src="main.js"></script>
+    <script type="module" src="chat.js"></script>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="loading" class="hidden fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center gap-2 rounded-full bg-base-100/70 backdrop-blur-md shadow-xl px-3 py-2 text-sm">
+      <span class="loading loading-spinner loading-sm"></span>Loading
+    </div>
+    <div class="fixed left-4 top-4 flex flex-col gap-2 max-h-[calc(100vh-6.5rem)]">
+      <div id="timeline" class="hidden w-[260px] max-h-[40vh] shrink-0 overflow-y-auto rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-3 text-sm"></div>
+      <div id="bodies" class="hidden w-[260px] min-h-0 overflow-y-auto rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-3 text-sm"></div>
+    </div>
+    <div class="fixed bottom-4 left-1/2 -translate-x-1/2 w-[min(720px,calc(100vw-2rem))] flex flex-col gap-2">
+      <div id="panel" class="hidden max-h-[50vh] overflow-y-auto rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-4 space-y-4"></div>
+      <div id="thumbs" class="hidden self-start flex gap-2 rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-2"></div>
+      <div id="section-card" class="hidden self-start flex items-center gap-2 rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-2">
+        <div class="join">
+          <button class="btn btn-sm join-item" data-axis="0">X</button>
+          <button class="btn btn-sm join-item" data-axis="1">Y</button>
+          <button class="btn btn-sm join-item" data-axis="2">Z</button>
+        </div>
+        <button id="section-flip" class="btn btn-ghost btn-sm btn-square" aria-label="Flip" title="Flip">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-4"><path d="m16 3 4 4-4 4" /><path d="M20 7H4" /><path d="m8 21-4-4 4-4" /><path d="M4 17h16" /></svg>
+        </button>
+        <input id="section-range" type="range" min="0" max="1000" class="range range-xs w-40" aria-label="Section offset" />
+      </div>
+      <div class="flex items-end gap-2 rounded-[28px] bg-base-100/70 backdrop-blur-md shadow-xl p-2">
+        <div class="dropdown dropdown-top">
+          <div class="tooltip in-[.dropdown:focus-within]:before:hidden in-[.dropdown:focus-within]:after:hidden" data-tip="Projects">
+            <button tabindex="0" class="btn btn-ghost btn-circle" aria-label="Projects">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+            </button>
+          </div>
+          <div id="menu" tabindex="0" class="dropdown-content z-10 mb-4 w-64 rounded-2xl bg-base-100 shadow-xl p-2">
+            <ul class="menu w-full p-0">
+              <li><button id="new" class="flex">New<kbd class="kbd kbd-sm ml-auto">⌘N</kbd></button></li>
+              <li><button id="export" class="flex">Export…<kbd class="kbd kbd-sm ml-auto">⌘S</kbd></button></li>
+              <li class="menu-title">Open</li>
+            </ul>
+            <ul id="projects" class="menu flex-nowrap w-full p-0 max-h-60 overflow-y-auto"></ul>
+          </div>
+        </div>
+        <div class="tooltip" data-tip="Timeline">
+          <button id="history" class="btn btn-ghost btn-circle" aria-label="Timeline" disabled>
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><line x1="6" x2="6" y1="3" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></svg>
+          </button>
+        </div>
+        <div class="tooltip" data-tip="Bodies">
+          <button id="bodies-toggle" class="btn btn-ghost btn-circle" aria-label="Bodies" disabled>
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" /><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" /><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" /></svg>
+          </button>
+        </div>
+        <div class="tooltip" data-tip="Section view">
+          <button id="section-toggle" class="btn btn-ghost btn-circle" aria-label="Section view" disabled>
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><circle cx="6" cy="6" r="3" /><path d="M8.12 8.12 12 12" /><path d="M20 4 8.12 15.88" /><circle cx="6" cy="18" r="3" /><path d="M14.8 14.8 20 20" /></svg>
+          </button>
+        </div>
+        <div id="play-tip" class="tooltip hidden" data-tip="Run motors">
+          <button id="play" class="btn btn-ghost btn-circle" aria-label="Run motors">
+            <svg id="play-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><polygon points="6 3 20 12 6 21 6 3" /></svg>
+            <svg id="pause-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5 hidden"><rect x="14" y="4" width="4" height="16" rx="1" /><rect x="6" y="4" width="4" height="16" rx="1" /></svg>
+          </button>
+        </div>
+        <div class="tooltip" data-tip="Replies">
+          <div class="indicator">
+            <span id="dot" class="indicator-item status status-primary hidden top-2 right-2 translate-0"></span>
+            <button id="toggle" class="btn btn-ghost btn-circle" aria-label="Replies">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" /></svg>
+            </button>
+          </div>
+        </div>
+        <textarea id="input" rows="1" class="textarea textarea-ghost bg-transparent flex-1 focus:outline-none resize-none border-0 min-h-0 max-h-48 leading-6 py-2" placeholder="Describe a change…" autocomplete="off"></textarea>
+        <button id="send" class="btn btn-primary btn-circle" aria-label="Send">
+          <svg id="arrow" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
+          <svg id="stop-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="size-4 hidden"><rect x="4" y="4" width="16" height="16" rx="2" /></svg>
+        </button>
+      </div>
+    </div>
+  </body>
+</html>
