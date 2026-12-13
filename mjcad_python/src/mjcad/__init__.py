@@ -1167,7 +1167,9 @@ def run_build123d(code: str, ctx: Context) -> str:
     by a constraint from the screw's hinge: ratio = lead/(2*pi)*0.001 (the slide is in m inside
     the constraint, lead in mm: 8 mm lead gives 0.00127); a belt-driven carriage likewise with
     ratio = PD/2*0.001 (PD = teeth*2/pi mm). Printed parts need clearance: rod holes d+0.3,
-    bearing pockets OD+0.2; they join an extrusion only via T-nuts and screws.
+    bearing pockets OD+0.2; they join an extrusion only via T-nuts and screws. Every slide joint needs "range": [lo, hi]
+    in mm, its real travel from the initial position (a lead screw nut stops before the screw's
+    end supports), or the motor drives it off the end.
 
     Contacts are on between all bodies (each part is decomposed into convex pieces, so
     gear teeth and cam profiles collide accurately; building takes a few seconds per

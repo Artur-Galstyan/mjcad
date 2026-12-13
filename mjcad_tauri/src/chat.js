@@ -357,7 +357,7 @@ const hwToggle = /** @type {HTMLInputElement} */ ($("hw-toggle"));
 const KEYS = [
   ["Global", [["⌘N", "New project"], ["⌘S", "Export"], ["i /", "Focus prompt"], ["?", "This cheatsheet"]]],
   ["Prompt", [["Enter", "Send (queues while the agent runs)"], ["Shift+Enter", "Newline"], ["Esc", "Normal mode"], ["Esc Esc", "Leave prompt"], ["h j k l", "Move"], ["w b e", "Word motions"], ["0 ^ $", "Line start / first char / end"], ["gg G", "First / last line"], ["i a I A o O", "Enter insert mode"], ["x dd D C cc dw cw", "Delete / change"], ["u", "Undo"], ["p", "Paste"], ["Enter", "Send (normal mode)"]]],
-  ["Viewer", [["h l", "Orbit left / right"], ["j k", "Orbit down / up"], ["H J K L", "Pan"], ["+ -", "Zoom"], ["f", "Fit"], ["Esc", "Clear selection"], ["b", "Focus bodies list"], ["B", "Show / hide bodies list"], ["x", "Hide selected"], ["o", "Isolate selected"], ["s", "Section view"], ["Space", "Play / pause"], ["Click", "Drill body, face, edge, vertex"], ["Shift+Click", "Multi-select"], ["Shift+Drag", "Box select"]]],
+  ["Viewer", [["h l", "Orbit left / right"], ["j k", "Orbit down / up"], ["H J K L", "Pan"], ["+ -", "Zoom"], ["f", "Fit"], ["Esc", "Clear selection"], ["b", "Focus bodies list"], ["B", "Show / hide bodies list"], ["x", "Hide selected"], ["o", "Isolate selected"], ["s", "Section view"], ["Space", "Play / pause"], ["m", "Show / hide motor speeds"], ["Click", "Drill body, face, edge, vertex"], ["Shift+Click", "Multi-select"], ["Shift+Drag", "Box select"]]],
   ["Bodies list", [["j k", "Move"], ["Enter", "Select"], ["Shift+Enter", "Add to selection"], ["x", "Hide"], ["o", "Isolate"], ["za Space", "Collapse group"], ["Esc", "Back to viewer"]]],
 ];
 $("keys-list").append(...KEYS.map(([g, rows]) => {

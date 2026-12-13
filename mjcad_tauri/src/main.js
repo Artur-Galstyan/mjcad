@@ -248,6 +248,7 @@ bodiesCard.addEventListener("keydown", (e) => {
   else if (e.key === " " || (e.key === "a" && z)) toggleGroup();
   else if (e.key === "Escape") bodiesCard.blur();
   else if (e.key === "B") (bodiesBtn.click(), bodiesCard.blur());
+  else if (e.key === "m") (motorsHidden = !motorsHidden, showMotors());
   else return;
   e.preventDefault();
 });
@@ -366,13 +367,15 @@ addEventListener("mjcad:project", () => ((section = null), applySection()));
 const motorCard = document.createElement("div");
 motorCard.className = "hidden self-start flex flex-col gap-1 rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-2 text-xs";
 secCard.after(motorCard);
+let motorsHidden = false;
+const showMotors = () => motorCard.classList.toggle("hidden", !model?.nu || !playing || motorsHidden);
 /** @param {MjModel} m */
 function buildMotors(m) {
   const def = Array.from({ length: m.nu }, (_, i) => m.actuator_user[i * m.nuser_actuator]);
   const names = def.map((_, i) => nameAt(m.name_actuatoradr[i]) || "motor " + (i + 1));
   const key = [...names, ...def].join();
   if (key !== actKey) (actKey = key, (speeds = def));
-  motorCard.classList.toggle("hidden", !m.nu);
+  showMotors();
   motorCard.replaceChildren(...def.map((d, i) => {
     const max = Math.abs(d) * 3 || 10;
     const row = document.createElement("label");
@@ -639,6 +642,7 @@ resize();
 /** @param {boolean} on */
 function setPlay(on) {
   playing = on && !!model?.nu;
+  showMotors();
   if (data && model) {
     for (let i = 0; i < model.nu; i++) data.ctrl[i] = playing ? speeds[i] : 0;
     if (!playing) data.qvel.fill(0);

@@ -99,6 +99,7 @@ PROMPT = (
     "screw's hinge by a joint constraint with ratio = lead/(2*pi)*0.001, a belt carriage with ratio = PD/2*0.001 "
     "(the slide is in metres there, the lead in mm). Printed parts need clearance: rod holes d+0.3, bearing "
     "pockets OD+0.2; extrusion slots hold printed parts only via T-nuts and screws. "
+    "Give every slide joint a range = its real travel (a nut stops before the screw's end supports). "
     "A lead screw turns 8 mm per turn, so give its motor about 20 rad/s or the carriage barely moves. "
     "Group related bodies with a `group/` prefix in the label, e.g. `frame/hw_post_1`, `x_axis/carriage`; "
     "hw_ goes on the last segment. "
