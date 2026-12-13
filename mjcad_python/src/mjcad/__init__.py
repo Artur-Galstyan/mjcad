@@ -16,7 +16,7 @@ import sys
 import tempfile
 import traceback
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -133,6 +133,8 @@ if not db.execute("SELECT 1 FROM nodes").fetchone():
     set_current(0)
 current = int(db.execute("SELECT value FROM state WHERE key='current'").fetchone()[0])
 part, mech = load(current)
+row = db.execute("SELECT value FROM state WHERE key='hw_collision'").fetchone()
+hw_collision = row[0] if row else "simple"
 selection: list[dict] = []
 hidden: list[str] = []
 
@@ -189,6 +191,10 @@ def forbidden(request: Request) -> Response | None:
 JOINTS = {"hinge", "slide", "ball", "free", "fixed"}
 CONSTRAINTS = {"joint", "connect", "weld"}
 KV = 1
+
+
+def is_hw(label: str) -> bool:
+    return label.rsplit("/", 1)[-1].startswith("hw_")
 
 
 def labels(p: build123d.Shape) -> list[str]:
@@ -285,14 +291,21 @@ def decompose(u: np.ndarray, tri: np.ndarray) -> list[np.ndarray]:
     return [np.asarray(h) for h in pickle.loads(r.stdout)]
 
 
-def hulls(s: build123d.Shape) -> list[np.ndarray]:
+def mesh_tol(s: build123d.Shape, coarse: bool) -> tuple[float, float]:
+    """(tolerance mm, angle rad) for tessellation; coarse is for simple-collision hardware."""
+    d = s.bounding_box().diagonal
+    return (d * 1e-3, 0.5) if coarse else (d * 4e-4, 0.2)
+
+
+def hulls(s: build123d.Shape, simple: bool = False) -> list[np.ndarray]:
     """Convex pieces (mm) of a shape. CoACD threshold 0.02 gives about two hulls per gear tooth
     and no overlap between meshing teeth (0.05 overlapped by 0.35 mm; 0.01 doubles the time);
     a 24-tooth gear takes ~4 s. Preprocess "auto" only repairs non-manifold meshes (same cost
-    on good ones). Cached by the BREP bytes, so unchanged parts are not decomposed again."""
-    key = hashlib.sha1(dump(s)).hexdigest()
+    on good ones). Cached by the BREP bytes, so unchanged parts are not decomposed again.
+    simple: one hull of the whole shape (MuJoCo hulls the points) instead of CoACD pieces."""
+    key = hashlib.sha1(dump(s)).hexdigest() + "s" * simple
     if key not in hull_cache:
-        v, t = s.tessellate(s.bounding_box().diagonal * 4e-4, 0.2)
+        v, t = s.tessellate(*mesh_tol(s, simple))
         pts = np.array([(p.X, p.Y, p.Z) for p in v])
         u, inv = np.unique(pts.round(6), axis=0, return_inverse=True)
         tri = inv[np.array(t)]
@@ -301,7 +314,7 @@ def hulls(s: build123d.Shape) -> list[np.ndarray]:
             & (tri[:, 1] != tri[:, 2])
             & (tri[:, 0] != tri[:, 2])
         ]
-        hull_cache[key] = decompose(u, tri) or [u]
+        hull_cache[key] = [u] if simple else decompose(u, tri) or [u]
     return hull_cache[key]
 
 
@@ -385,18 +398,25 @@ def pack(m: mujoco.MjModel) -> bytes:
     return buf.tobytes()
 
 
-def build(p: build123d.Shape, mech: dict) -> tuple[bytes, bytes]:
+def build(
+    p: build123d.Shape, mech: dict, note: Callable[[str], None] = lambda _: None
+) -> tuple[bytes, bytes]:
     names = labels(p)
     shapes = list(p.children) if names else [p]
     order = check(names, mech)
     if not p.solids():
         m = mujoco.MjModel.from_xml_string(mjcf([], [], mech, []))
-        return pack(m), b'{"faces": [], "edges": []}'
+        return pack(m), b'{"faces": [], "edges": [], "verts": []}'
     nm, od = names or ["part"], order or ["part"]
     movable = any(j.get("type", "fixed") != "fixed" for j in mech["joints"].values())
-    hs = [hulls(x) if movable else [] for x in shapes]
+    coarse = [hw_collision == "simple" and is_hw(n) for n in nm]
+    hs = []
+    for i, (x, c) in enumerate(zip(shapes, coarse, strict=True), 1):
+        if movable:
+            note(f"Collision shapes {i}/{len(nm)}: {nm[i - 1]}")
+        hs.append(hulls(x, c) if movable else [])
 
-    # contacts are off between bodies linked by a constraint, and between bodies that already overlap by more than 0.1 mm
+    # contacts are off between bodies linked by a constraint, between bodies that already overlap by more than 0.1 mm, and between hardware that already touches (a bearing on its rod)
     def rigid(n: str) -> list[str]:
         kids = [
             c
@@ -415,17 +435,22 @@ def build(p: build123d.Shape, mech: dict) -> tuple[bytes, bytes]:
     xml = mjcf(nm, od, mech, hs, skip)
     with tempfile.TemporaryDirectory() as d:
         files = {}
-        for i, s in enumerate(shapes):
-            export_stl(s, str(Path(d) / "s.stl"), 0.005, 0.2)
+        for i, (s, c) in enumerate(zip(shapes, coarse, strict=True)):
+            note(f"Meshing {i + 1}/{len(nm)}: {nm[i]}")
+            export_stl(s, str(Path(d) / "s.stl"), *mesh_tol(s, c))
             files[f"m{i}.stl"] = (Path(d) / "s.stl").read_bytes()
+        note("Compiling physics")
         m = mujoco.MjModel.from_xml_string(xml, files)
         d = mujoco.MjData(m)
         mujoco.mj_forward(m, d)
-        for c in d.contact.geom[d.contact.dist < -1e-4]:
-            a, b = sorted(m.body(m.geom_bodyid[g]).name for g in c)
-            if (pair := (a, b)) not in skip:
+        for g, dist in zip(
+            d.contact.geom.tolist(), d.contact.dist.tolist(), strict=True
+        ):
+            a, b = sorted(m.body(m.geom_bodyid[i]).name for i in g)
+            if (pair := (a, b)) not in skip and (dist < -1e-4 or is_hw(a) and is_hw(b)):
                 skip.append(pair)
         m = mujoco.MjModel.from_xml_string(mjcf(nm, od, mech, hs, skip), files)
+    note("Preparing selection")
     ids = [(order or ["part"]).index(n) + 1 for n in names or ["part"]]
     return pack(m), topology(p, shapes, ids)
 
@@ -455,7 +480,12 @@ def topology(
                     ],
                 }
             )
-    return json.dumps({"faces": faces, "edges": edges}).encode()
+    verts = [
+        {"body": body, "point": [round(c * 0.001, 6) for c in (v.X, v.Y, v.Z)]}
+        for body, s in zip(ids, shapes, strict=True)
+        for v in s.vertices()
+    ]
+    return json.dumps({"faces": faces, "edges": edges, "verts": verts}).encode()
 
 
 def face(f: build123d.Face, body: int) -> dict:
@@ -477,25 +507,46 @@ def face(f: build123d.Face, body: int) -> dict:
     }
 
 
-def artifacts() -> tuple[bytes, bytes]:
+build_lock = asyncio.Lock()
+progress = (-1, "")
+
+
+def reporter(base: int, run: Run | None = None) -> Callable[[str], None]:
+    def note(s: str) -> None:
+        global progress
+        progress = (base, s)
+        if run and s:
+            run.status = f"Building model \N{EM DASH} {s[:1].lower()}{s[1:]}"
+
+    return note
+
+
+async def artifacts() -> tuple[bytes, bytes]:
     global built
-    if live := next(
-        (r.built for r in runs.values() if r.base == current and r.built), None
-    ):
-        return live
-    if built is None:
+    async with build_lock:
+        if live := next(
+            (r.built for r in runs.values() if r.base == current and r.built), None
+        ):
+            return live
+        if built is not None:
+            return built
+        cur, ver, p, m, was_dirty = current, version, part, mech, dirty
         row = None
-        if not dirty:
+        if not was_dirty:
             row = db.execute(
-                "SELECT mjb, topo FROM nodes WHERE id=?", (current,)
+                "SELECT mjb, topo FROM nodes WHERE id=?", (cur,)
             ).fetchone()
         if not row or row[0] is None or row[1] is None:
-            row = build(part, mech)
-            if not dirty:
-                db.execute("UPDATE nodes SET mjb=?, topo=? WHERE id=?", (*row, current))
+            try:
+                row = await asyncio.to_thread(build, p, m, reporter(cur))
+            finally:
+                reporter(cur)("")
+            if not was_dirty and version == ver:
+                db.execute("UPDATE nodes SET mjb=?, topo=? WHERE id=?", (*row, cur))
                 db.commit()
-        built = row
-    return built
+        if version == ver and part is p:
+            built = row
+        return row
 
 
 def switch(i: int) -> None:
@@ -508,12 +559,36 @@ def switch(i: int) -> None:
 
 @server.custom_route("/model.mjb", methods=["GET"])
 async def model(_request: object) -> Response:
-    return Response(artifacts()[0], media_type="application/octet-stream", headers=CORS)
+    return Response(
+        (await artifacts())[0], media_type="application/octet-stream", headers=CORS
+    )
 
 
 @server.custom_route("/topology.json", methods=["GET"])
 async def topology_route(_request: object) -> Response:
-    return Response(artifacts()[1], media_type="application/json", headers=CORS)
+    return Response((await artifacts())[1], media_type="application/json", headers=CORS)
+
+
+@server.custom_route("/settings", methods=["GET"])
+async def get_settings(_request: object) -> Response:
+    return JSONResponse({"hw_collision": hw_collision}, headers=CORS)
+
+
+@server.custom_route("/settings", methods=["POST"])
+async def set_settings(request: Request) -> Response:
+    global hw_collision, built, version
+    if bad := forbidden(request):
+        return bad
+    v = json.loads(await request.body()).get("hw_collision")
+    if v not in ("simple", "detailed"):
+        return Response(status_code=400, headers=CORS)
+    if v != hw_collision:
+        hw_collision, built = v, None
+        db.execute("INSERT OR REPLACE INTO state VALUES('hw_collision', ?)", (v,))
+        db.execute("UPDATE nodes SET mjb=NULL, topo=NULL")
+        db.commit()
+        version += 1
+    return Response(headers=CORS)
 
 
 @server.custom_route("/selection", methods=["POST"])
@@ -592,7 +667,13 @@ async def chat_route(request: Request) -> Response:
             chat(message, parsed, session, set_status, run.id)
         )
         reply, session = await run.task
-        run.built = run.built or build(run.part, run.mech)
+        if not run.built:
+            try:
+                run.built = await asyncio.to_thread(
+                    build, run.part, run.mech, reporter(run.base, run)
+                )
+            finally:
+                reporter(run.base)("")
         cur = db.execute(
             "INSERT INTO nodes(parent, prompt, reply, session, brep, mjb, topo, mech, images) VALUES(?,?,?,?,?,?,?,?,?)",
             (
@@ -681,13 +762,12 @@ async def export(request: Request) -> Response:
     if not part.solids():
         return Response("Nothing to export", 400, CORS)
     kids = [
-        b
-        for b in (part.children if labels(part) else [part])
-        if not b.label.startswith("hw_")
+        b for b in (part.children if labels(part) else [part]) if not is_hw(b.label)
     ]
     if not kids and ext in (".3mf", ".stl"):
         return Response("Only hardware (hw_), nothing to print", 400, CORS)
-    try:
+
+    def write() -> None:
         if ext == ".3mf":
             mesher = Mesher()
             for b in kids:
@@ -697,6 +777,9 @@ async def export(request: Request) -> Response:
             export_stl(build123d.Compound(kids), str(path))
         else:
             export_step(part, str(path))
+
+    try:
+        await asyncio.to_thread(write)
     except (OSError, RuntimeError) as e:
         return Response(str(e), 400, CORS)
     return Response(headers=CORS)
@@ -723,7 +806,7 @@ async def lineage(_request: object) -> JSONResponse:
 @server.custom_route("/events", methods=["GET"])
 async def events(request: Request) -> StreamingResponse:
     async def stream():
-        sent = sent_status = sent_snap = None
+        sent = sent_status = sent_snap = sent_prog = None
         while not await request.is_disconnected():
             if version != sent:
                 sent = version
@@ -731,6 +814,10 @@ async def events(request: Request) -> StreamingResponse:
             if (st := [(r.id, r.status) for r in runs.values()]) != sent_status:
                 sent_status = st
                 yield "event: status\ndata: \n\n"
+            base, text = progress
+            if (text := text if base == current else "") != (sent_prog or ""):
+                sent_prog = text
+                yield f"event: progress\ndata: {text}\n\n"
             if sent_snap is None:
                 sent_snap = snapshot_request
             elif snapshot_request != sent_snap:
@@ -761,15 +848,15 @@ def info(part: Any, mech: dict) -> str:
         f"edges={len(part.edges())} solids={len(part.solids())}; "
         f"bodies={labels(part) or 1} joints={list(mech['joints'])} "
         f"constraints={len(mech['constraints'])}"
-    )
+    )[:20000]
 
 
 @server.tool()
 def get_part_info(ctx: Context) -> str:
     """Summarise the current part: bounding box (mm), volume (mm^3) and counts.
 
-    Units are mm, Z is up. Faces and edges are indexed as part.faces()[i] and
-    part.edges()[i]; indices become invalid whenever the part changes.
+    Units are mm, Z is up. Faces, edges and vertices are indexed as part.faces()[i],
+    part.edges()[i] and part.vertices()[i]; indices become invalid whenever the part changes.
     """
     _, p, m = target(ctx)
     return info(p, m)
@@ -779,8 +866,9 @@ def get_part_info(ctx: Context) -> str:
 def get_selection(ctx: Context) -> str:
     """Describe what the user selected in the viewer, as JSON.
 
-    Each item has type ("face" or "edge"), index (part.faces()[index] or
-    part.edges()[index]), geom_type and centre (mm, Z up). Faces also have
+    Each item has type ("face", "edge" or "vertex"), index (part.faces()[index],
+    part.edges()[index] or part.vertices()[index]), geom_type and centre (mm, Z up;
+    for a vertex the point). Faces also have
     normal (at the centre) and area (mm^2); edges also have length (mm).
     Body items (the user picked a whole labelled body) have type "body", label,
     index (position in the labelled children), bbox min and max (mm), volume
@@ -817,6 +905,9 @@ def get_selection(ctx: Context) -> str:
             n = f.normal_at(f.center())
             extra = {"normal": [n.X, n.Y, n.Z], "area": f.area}
             o = f
+        elif s["type"] == "vertex":
+            o = part.vertices()[i]
+            extra = {}
         else:
             o = part.edges()[i]
             extra = {"length": o.length}
@@ -846,7 +937,7 @@ def check_print(ctx: Context) -> str:
 
     Lists every body (labelled child, or the whole part): bbox size in mm, volume,
     solid count (should be 1), validity and whether it fits on the bed. Bodies labelled
-    hw_ are purchased hardware: listed as "hardware (not printed)" with no bed check. Then flags
+    hw_ (after an optional group/ prefix) are purchased hardware: listed as "hardware (not printed)" with no bed check. Then flags
     every pair of bodies that overlaps ("OVERLAP", interference volume in mm^3) or
     is closer than 0.2 mm ("too tight (x mm)"); printed parts that overlap fuse and
     parts that nearly touch bind (hardware is only checked for overlap). Ends with "OK" if nothing is flagged; otherwise
@@ -860,9 +951,9 @@ def check_print(ctx: Context) -> str:
     names = names or ["part"]
     bed = sorted((250, 220, 270))
     out, bad = [], 0
-    hw = [n.startswith("hw_") for n in names]
+    hw = [is_hw(n) for n in names]
     for n, b in zip(names, bodies, strict=True):
-        if n.startswith("hw_"):
+        if is_hw(n):
             out.append(f"{n}: hardware (not printed)")
             continue
         s = b.bounding_box().size
@@ -883,12 +974,12 @@ def check_print(ctx: Context) -> str:
         elif not (hw[i] or hw[j]) and (d := a.distance_to(b)) < 0.2:
             out.append(f"{names[i]} / {names[j]}: too tight ({d:.2f} mm)")
             bad += 1
-    return "\n".join([*out, "OK" if not bad else f"{bad} problem(s)"])
+    return "\n".join([*out, "OK" if not bad else f"{bad} problem(s)"])[:20000]
 
 
 @server.tool()
 def standard_parts(query: str = "") -> str:
-    """List standard parts from bd_warehouse, gears from py_gearworks and motors (`parts.motor`) (use them via run_build123d).
+    """List standard parts from bd_warehouse, gears from py_gearworks motors (`parts.motor`) and hardware (`parts.hardware()`) (use them via run_build123d).
 
     With no query: the available part classes by module. With a class name (e.g.
     "SocketHeadCapScrew"): its types and sizes, or its signature if it has none.
@@ -907,17 +998,21 @@ def standard_parts(query: str = "") -> str:
     if not query:
         classes["gearworks"] = GEARS
         classes["motors"] = parts.MOTORS
+        classes["parts"] = parts.HARDWARE
         return "\n".join(f"{m}: {', '.join(cs)}" for m, cs in classes.items() if cs)[
             :3000
         ]
     classes["gearworks"] = GEARS
     classes["motors"] = parts.MOTORS
+    classes["parts"] = parts.HARDWARE
     for cs in classes.values():
         if query in cs:
             c = cs[query]
             if hasattr(c, "types") and hasattr(c, "sizes"):
                 out = [f"{t}: {', '.join(c.sizes(t))}" for t in sorted(c.types())]
                 return "\n".join(out)[:3000]
+            if inspect.isfunction(c):
+                return f"parts.{query}{inspect.signature(c)}: {c.__doc__}"
             if isinstance(c, dict):
                 return f"parts.motor({query!r}, length=None): {json.dumps(c)}"
             return f"{query}{inspect.signature(c.__init__)}"[:1500]
@@ -968,6 +1063,10 @@ def run_build123d(code: str, ctx: Context) -> str:
     part.edges()[i]) are invalid after any change. Whatever the code print()s (and
     writes to stderr) is returned too, under "Output:" (last 4000 characters), also
     when the code raises: print values you want to check.
+
+    Group related bodies by putting a group prefix in the label: `frame/hw_post_1`,
+    `x_axis/carriage` (one level); `hw_` goes on the last segment. Joints, constraints and
+    parents use the full label.
 
     Moving parts: make `part` a Compound whose direct children each have a unique
     `label`: `a.label = "gear_a"; part = Compound(children=[a, b])`. Every labelled
@@ -1048,7 +1147,7 @@ def run_build123d(code: str, ctx: Context) -> str:
       constraints = [{"type": "connect", "a": "coupler", "b": "rocker", "point": P}]
 
     Purchased hardware (screws, nuts, bearings, inserts) gets a label starting with
-    `hw_`: it is not printed, so it is skipped in .3mf/.stl export and the bed check.
+    `hw_` (after an optional group prefix): it is not printed, so it is skipped in .3mf/.stl export and the bed check.
 
     Motors: standard motors (steppers, servos, DC, BLDC) are hardware: `stator, rotor =
     parts.motor("NEMA17", 40)`; `parts.motors()` lists them with mount holes, boss, shaft
@@ -1059,6 +1158,16 @@ def run_build123d(code: str, ctx: Context) -> str:
     user presses Play in the viewer. Parts on the shaft (pinion, coupler) get a `fixed` joint
     with `parent` = the rotor. The printed mount needs a recess for the boss (+0.4 mm) and
     clearance holes (M3: 3.2 mm) on the motor's hole pattern.
+
+    Hardware: aluminium extrusions, T-nuts, brackets, rods, linear bearings, lead screws and
+    nuts, couplers, GT2 pulleys and idlers are in `parts` (`parts.hardware()` lists them with
+    orientation and sizes). Label them `hw_...` (skipped in print export). Extrusions, T-nuts and
+    brackets get `fixed` joints; a linear bearing or carriage slides on a rod with a `slide`
+    joint whose `parent` is the rod's body (so contact is skipped). A lead screw nut is driven
+    by a constraint from the screw's hinge: ratio = lead/(2*pi)*0.001 (the slide is in m inside
+    the constraint, lead in mm: 8 mm lead gives 0.00127); a belt-driven carriage likewise with
+    ratio = PD/2*0.001 (PD = teeth*2/pi mm). Printed parts need clearance: rod holes d+0.3,
+    bearing pockets OD+0.2; they join an extrusion only via T-nuts and screws.
 
     Contacts are on between all bodies (each part is decomposed into convex pieces, so
     gear teeth and cam profiles collide accurately; building takes a few seconds per
@@ -1093,7 +1202,13 @@ def run_build123d(code: str, ctx: Context) -> str:
         new_mech = json.loads(
             json.dumps({"joints": ns["joints"], "constraints": ns["constraints"]})
         )
-        new_built = build(new, new_mech)
+        old_status = r.status if r else ""
+        try:
+            new_built = build(new, new_mech, reporter(r.base if r else current, r))
+        finally:
+            reporter(r.base if r else current)("")
+            if r:
+                r.status = old_status
     except Exception:  # noqa: BLE001 - any error in agent code goes back to the agent
         return traceback.format_exc() + printed(out)
     if r:

@@ -2,7 +2,8 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { save } from "@tauri-apps/plugin-dialog";
 
-import { API, fetchRetry } from "./api.js";
+import { API, fetchRetry, pill } from "./api.js";
+import { attachVim } from "./vim.js";
 
 /** @typedef {{ id: number, parent: number | null, prompt: string, reply: string, images: string[] }} Node */
 /** @typedef {{ root: number, base: number, prompt: string, status: string }} Run */
@@ -19,6 +20,8 @@ const thumbs = $("thumbs");
 const send = /** @type {HTMLButtonElement} */ ($("send"));
 
 /** @type {string[]} */ const imgs = [];
+/** @type {Map<number, { text: string, images: string[] }[]>} */ const queues = new Map();
+const queue = $("queue"), agent = $("agent"), agentText = $("agent-text");
 
 /** @param {string[]} srcs @param {(i: number) => void} [remove] */
 function strip(srcs, remove) {
@@ -101,15 +104,16 @@ async function refresh() {
   if (r || !submitting.has(root)) {
     pending = r?.prompt ?? null;
     status = r?.status ?? "";
-    input.placeholder = pending === null ? "Describe a change…" : status || "Working…";
-    lock(pending !== null);
   }
+  const next = !r && !submitting.has(root) && queues.get(root)?.shift();
   render();
+  if (next) run(next.text, next.images);
 }
 
 /** @param {boolean} on */
 function lock(on) {
-  input.disabled = on;
+  agent.classList.toggle("hidden", !on);
+  agentText.textContent = status || "Working…";
   arrow.classList.toggle("hidden", on);
   stopIcon.classList.toggle("hidden", !on);
 }
@@ -126,11 +130,11 @@ async function go(path, body, id, project = false) {
   if (switching !== null) return;
   switching = id;
   render();
-  $("loading").classList.remove("hidden");
+  pill("open", project ? "Opening project…" : "Loading");
   if (project) dispatchEvent(new Event("mjcad:project"));
   await fetch(API + path, { method: "POST", body }).catch(() => {
     switching = null;
-    $("loading").classList.add("hidden");
+    pill("open", null);
     render();
   });
 }
@@ -139,12 +143,15 @@ async function exportModel() {
   if (switching !== null) return;
   const path = await save({ defaultPath: "model.3mf", filters: [{ name: "3MF", extensions: ["3mf"] }, { name: "STEP", extensions: ["step"] }, { name: "STL", extensions: ["stl"] }] });
   if (!path) return;
+  pill("export", "Exporting…");
   try {
     const r = await fetch(API + "export", { method: "POST", body: path });
     error = r.ok ? null : await r.text();
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }
+  pill("export", error ? null : "Exported");
+  if (!error) setTimeout(() => pill("export", null), 1500);
   if (error) setOpen(true);
   render();
 }
@@ -167,6 +174,18 @@ function renderProjects() {
   }));
 }
 
+function renderQueue() {
+  const q = queues.get(rootOf(current)) ?? [];
+  queue.replaceChildren(...q.map((p, i) => {
+    const row = el("flex items-center gap-2 opacity-70");
+    const x = Object.assign(document.createElement("button"), { className: "btn btn-ghost btn-circle btn-xs", textContent: "✕", ariaLabel: "Remove" });
+    x.onclick = () => (q.splice(i, 1), renderQueue());
+    row.append(el("truncate", p.text || "(image)"), x);
+    return row;
+  }));
+  queue.classList.toggle("hidden", !q.length);
+}
+
 function syncTimeline() {
   const has = nodes.some((n) => n.parent === rootOf(current));
   /** @type {HTMLButtonElement} */ (histBtn).disabled = !has;
@@ -176,6 +195,8 @@ function syncTimeline() {
 function render() {
   syncTimeline();
   renderProjects();
+  renderQueue();
+  lock(pending !== null);
   const kids = nodes.map(() => /** @type {number[]} */ ([]));
   nodes.forEach((n) => n.parent !== null && kids[n.parent].push(n.id));
   /** @type {number[]} */ const order = [];
@@ -248,17 +269,28 @@ const grow = () => {
   input.style.height = input.scrollHeight + "px";
 };
 
-const stop = () => pending !== null && fetch(API + "stop", { method: "POST", body: String(rootOf(current)) }).catch(() => {});
+const stop = () => {
+  queues.delete(rootOf(current));
+  renderQueue();
+  return pending !== null && fetch(API + "stop", { method: "POST", body: String(rootOf(current)) }).catch(() => {});
+};
 
-async function submit() {
-  const text = input.value.trim();
-  if ((!text && !imgs.length) || input.disabled) return;
-  const body = JSON.stringify({ prompt: text, images: imgs });
+function submit() {
+  const text = input.value.trim(), images = [...imgs];
+  if (!text && !images.length) return;
   imgs.length = 0;
   renderThumbs();
   input.value = "";
   grow();
-  lock(true);
+  if (pending === null) return run(text, images);
+  const root = rootOf(current);
+  queues.set(root, [...(queues.get(root) ?? []), { text, images }]);
+  renderQueue();
+}
+
+/** @param {string} text @param {string[]} images */
+async function run(text, images) {
+  const body = JSON.stringify({ prompt: text, images });
   const root = rootOf(current);
   submitting.add(root);
   pending = text;
@@ -277,7 +309,6 @@ async function submit() {
   submitting.delete(root);
   await refresh();
   if (panel.classList.contains("hidden")) dot.classList.remove("hidden");
-  input.focus();
 }
 
 histBtn.addEventListener("click", () => {
@@ -285,9 +316,13 @@ histBtn.addEventListener("click", () => {
   syncTimeline();
 });
 addEventListener("mjcad:version", refresh);
-addEventListener("mjcad:status", refresh);
+let statusTimer = 0;
+addEventListener("mjcad:status", () => {
+  statusTimer ||= setTimeout(() => ((statusTimer = 0), refresh()), 1000);
+});
 refresh();
 input.addEventListener("input", grow);
+const vim = attachVim(input, $("vim-badge"), submit);
 input.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
   e.preventDefault();
@@ -307,7 +342,57 @@ bar.addEventListener("drop", (e) => {
   attach(imageFiles(e.dataTransfer));
 });
 toggle.addEventListener("click", () => setOpen(panel.classList.contains("hidden")));
-addEventListener("keydown", (e) => e.key === "Escape" && (pending === null ? setOpen(false) : stop()));
+addEventListener("keydown", (e) => e.key === "Escape" && e.target !== input && setOpen(false));
+addEventListener("keydown", (e) => {
+  const t = e.target;
+  if ((e.key !== "i" && e.key !== "/") || e.metaKey || e.ctrlKey || e.altKey || t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return;
+  e.preventDefault();
+  vim.insert();
+  input.focus();
+});
+const keys = /** @type {HTMLDialogElement} */ ($("keys")), settings = /** @type {HTMLDialogElement} */ ($("settings"));
+const vimToggle = /** @type {HTMLInputElement} */ ($("vim-toggle"));
+const hwToggle = /** @type {HTMLInputElement} */ ($("hw-toggle"));
+/** @type {[string, string[][]][]} */
+const KEYS = [
+  ["Global", [["⌘N", "New project"], ["⌘S", "Export"], ["i /", "Focus prompt"], ["?", "This cheatsheet"]]],
+  ["Prompt", [["Enter", "Send (queues while the agent runs)"], ["Shift+Enter", "Newline"], ["Esc", "Normal mode"], ["Esc Esc", "Leave prompt"], ["h j k l", "Move"], ["w b e", "Word motions"], ["0 ^ $", "Line start / first char / end"], ["gg G", "First / last line"], ["i a I A o O", "Enter insert mode"], ["x dd D C cc dw cw", "Delete / change"], ["u", "Undo"], ["p", "Paste"], ["Enter", "Send (normal mode)"]]],
+  ["Viewer", [["h l", "Orbit left / right"], ["j k", "Orbit down / up"], ["H J K L", "Pan"], ["+ -", "Zoom"], ["f", "Fit"], ["Esc", "Clear selection"], ["b", "Focus bodies list"], ["B", "Show / hide bodies list"], ["x", "Hide selected"], ["o", "Isolate selected"], ["s", "Section view"], ["Space", "Play / pause"], ["Click", "Drill body, face, edge, vertex"], ["Shift+Click", "Multi-select"], ["Shift+Drag", "Box select"]]],
+  ["Bodies list", [["j k", "Move"], ["Enter", "Select"], ["Shift+Enter", "Add to selection"], ["x", "Hide"], ["o", "Isolate"], ["za Space", "Collapse group"], ["Esc", "Back to viewer"]]],
+];
+$("keys-list").append(...KEYS.map(([g, rows]) => {
+  const box = el("break-inside-avoid", "");
+  box.append(el("font-semibold mb-1", g), ...rows.map(([k, d]) => {
+    const r = el("flex items-center gap-2 py-0.5 text-sm"), c = el("flex gap-1 shrink-0");
+    c.append(...k.split(" ").map((x) => Object.assign(document.createElement("kbd"), { className: "kbd kbd-sm", textContent: x })));
+    r.append(el("flex-1", d), c);
+    return r;
+  }));
+  return box;
+}));
+$("keys-btn").addEventListener("click", () => keys.showModal());
+$("settings-btn").addEventListener("click", () => {
+  vimToggle.checked = localStorage.getItem("mjcad.vim") !== "0";
+  settings.showModal();
+  fetch(API + "settings").then((r) => r.json()).then((s) => (hwToggle.checked = s.hw_collision === "detailed")).catch(() => {});
+});
+hwToggle.addEventListener("change", () =>
+  fetch(API + "settings", { method: "POST", body: JSON.stringify({ hw_collision: hwToggle.checked ? "detailed" : "simple" }) }).catch(() => {}));
+vimToggle.addEventListener("change", () => {
+  localStorage.setItem("mjcad.vim", vimToggle.checked ? "1" : "0");
+  vim.sync();
+});
+addEventListener("keydown", (e) => {
+  const t = e.target;
+  if (e.key !== "?" || e.metaKey || e.ctrlKey || e.altKey || t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || keys.open) return;
+  e.preventDefault();
+  keys.showModal();
+});
+$("folder").querySelector("button")?.addEventListener("mousedown", (e) => {
+  if (!$("folder").matches(":focus-within")) return;
+  e.preventDefault();
+  /** @type {HTMLElement} */ (document.activeElement).blur();
+});
 const newProject = () => go("new", "", -1, true);
 $("new").addEventListener("click", newProject);
 $("export").addEventListener("click", exportModel);

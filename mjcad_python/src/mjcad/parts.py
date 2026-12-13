@@ -1,8 +1,10 @@
+import inspect
 import json
+from math import cos, pi, sin
 from typing import Any
 
 from build123d import Align as A
-from build123d import Axis, Box, Cylinder, Part, Pos, chamfer
+from build123d import Axis, Box, Cylinder, Part, Pos, Rot, chamfer
 
 
 def sq(p: float) -> list[tuple[float, float]]:
@@ -216,3 +218,151 @@ def motor(name: str, length: float | None = None) -> tuple[Part, Part]:
         z0 = bh + 0.5
         rotor += cyl(bell, h, z=z0) - cyl(bell - 3, stack + 1, z=z0)
     return st, rotor  # ty: ignore[invalid-explicit-return]
+
+
+# Nominal dims from memory, mm: check against the part in hand.
+# extrusion: (width, height, slot pitch, opening, lip, cavity, depth, bore); tnut: (screw, drill)
+EXT = {
+    "2020": (20, 20, 20, 6.2, 1.8, 11, 6.1, 4.2),
+    "2040": (20, 40, 20, 6.2, 1.8, 11, 6.1, 4.2),
+    "3030": (30, 30, 30, 8.2, 2.2, 16.5, 9, 6.8),
+}
+TNUT = {"2020": ("M5", 4.2), "2040": ("M5", 4.2), "3030": ("M6", 5)}
+BRACKET = {
+    "2020": (20, 3, 5.5),
+    "2040": (20, 3, 5.5),
+    "3030": (30, 4, 6.5),
+}  # leg, thickness, hole
+BEARINGS = {
+    "LM8UU": (8, 15, 24),
+    "LM10UU": (10, 19, 29),
+    "LM12UU": (12, 21, 30),
+}  # ID, OD, L
+
+
+def pick(table: dict, name: str) -> Any:
+    if name not in table:
+        raise ValueError(f"unknown {name!r}; one of {', '.join(table)}")
+    return table[name]
+
+
+def extrusion(name: str, length: float) -> Any:
+    """T-slot extrusion "2020", "2040" or "3030": centred on x=y=0, along +Z from z=0, a slot and a bore per 20 (30) mm cell."""
+    w, h, p, ow, lip, cw, depth, bore = pick(EXT, name)
+    e = box(w, h, length)
+    for i in range(round(w / p)):
+        for s in (-1, 1):
+            x, y = (i + 0.5) * p - w / 2, s * (h / 2 - lip / 2)
+            e -= box(ow, lip, length, x, y) + box(
+                cw, depth - lip, length, x, s * (h / 2 - (depth + lip) / 2)
+            )
+    for i in range(round(h / p)):
+        for s in (-1, 1):
+            y = (i + 0.5) * p - h / 2
+            e -= box(lip, ow, length, s * (w / 2 - lip / 2), y) + box(
+                depth - lip, cw, length, s * (w / 2 - (depth + lip) / 2), y
+            )
+    cells = [
+        ((i + 0.5) * p - w / 2, (j + 0.5) * p - h / 2)
+        for i in range(round(w / p))
+        for j in range(round(h / p))
+    ]
+    for x, y in cells:
+        for a in (45, -45):
+            e += Pos(x, y, 0) * Rot(0, 0, a) * box(p * 2**0.5, lip, length)
+    e &= box(w, h, length)
+    for x, y in cells:
+        e -= cyl(bore, length, x, y)
+    return e
+
+
+def tnut(name: str) -> Any:
+    """Sliding T-nut for "2020"/"2040" (M5) or "3030" (M6): 10 long along Y; the neck ends at the extrusion face z=0, the block sits below it (-Z) in the slot, the hole is along Z."""
+    _, drill = pick(TNUT, name)
+    _, _, _, ow, lip, cw, depth, _ = EXT[name]
+    n = box(ow - 0.4, 10, lip, z=-lip) + box(cw - 0.5, 10, lip - depth + 0.4, z=-lip)
+    return n - cyl(drill, depth, z=-depth)
+
+
+def bracket(name: str) -> Any:
+    """L corner bracket for "2020"/"2040"/"3030": corner at the origin, one leg along +X (hole along Z), one along +Z (hole along X), centred on y=0."""
+    s, t, hd = pick(BRACKET, name)
+    c = (s + t) / 2
+    b = box(s, s, t, s / 2, 0) + box(t, s, s, t / 2, 0)
+    return b - cyl(hd, t, c) - Pos(0, 0, c) * Rot(0, 90, 0) * cyl(hd, t)
+
+
+def rod(d: float, length: float) -> Any:
+    """Smooth rod, along +Z from z=0."""
+    return cyl(d, length)
+
+
+def linear_bearing(name: str) -> Any:
+    """Linear bearing "LM8UU" (8/15/24), "LM10UU" (10/19/29) or "LM12UU" (12/21/30) (ID/OD/L): a tube along +Z from z=0."""
+    i, o, n = pick(BEARINGS, name)
+    return cyl(o, n) - cyl(i, n)
+
+
+def leadscrew(length: float) -> Any:
+    """T8 lead screw (lead 8 mm, 4 starts) as a plain 8 mm rod along +Z from z=0."""
+    return cyl(8, length)
+
+
+def leadscrew_nut() -> Any:
+    """T8 brass flange nut: flange OD 22 at z=0..3.5, body OD 10.2 down to z=-11.5, bore 8, four 3.5 holes on a 16 circle."""
+    n = cyl(22, 3.5) + cyl(10.2, 15, z=-11.5) - cyl(8, 15, z=-11.5)
+    for k in range(4):
+        n -= cyl(3.5, 3.5, 8 * cos(k * pi / 2), 8 * sin(k * pi / 2))
+    return n
+
+
+def coupler(d1: float, d2: float) -> Any:
+    """Shaft coupler OD 19, length 25, along +Z from z=0: bore d1 in the lower half, d2 in the upper half."""
+    return cyl(19, 25) - cyl(d1, 12.5) - cyl(d2, 12.5, z=12.5)
+
+
+def gt2(teeth: int, bore: float, hub: float) -> Any:
+    od = teeth * 2 / pi - 0.508
+    z = hub + 1
+    body = cyl(od, 7, z=z)
+    for i in range(teeth):
+        a = 2 * pi * i / teeth
+        body -= cyl(1.3, 7, od / 2 * cos(a), od / 2 * sin(a), z)
+    p = body + cyl(od + 3, 1, z=hub) + cyl(od + 3, 1, z=z + 7)
+    if hub:
+        p += cyl(max(16, od + 3), hub)
+    return p - cyl(bore, hub + 9)
+
+
+def pulley(teeth: int, bore: float) -> Any:
+    """GT2 pulley (pitch diameter teeth*2/pi, OD = that - 0.508): 7 wide toothed section between 1 mm flanges, hub (OD 16) below, along +Z from z=0; total height 16."""
+    return gt2(teeth, bore, 7)
+
+
+def idler(teeth: int, bore: float) -> Any:
+    """GT2 idler (bore 3 or 5): toothed section between 1 mm flanges, no hub, along +Z from z=0; total height 9."""
+    return gt2(teeth, bore, 0)
+
+
+HARDWARE = {
+    f.__name__: f
+    for f in (
+        extrusion,
+        tnut,
+        bracket,
+        rod,
+        linear_bearing,
+        leadscrew,
+        leadscrew_nut,
+        coupler,
+        pulley,
+        idler,
+    )
+}
+
+
+def hardware() -> str:
+    """Hardware catalogue: one line per function with its signature, orientation and valid names."""
+    return "\n".join(
+        f"parts.{n}{inspect.signature(f)}: {f.__doc__}" for n, f in HARDWARE.items()
+    )

@@ -38,6 +38,9 @@ STATUS = {
     "standard_parts": "Looking up standard parts…",
 }
 PROMPT = (
+    f"Your tools are {', '.join(TOOLS)}; this prompt calls them by short names (run_build123d, ...). "
+    "If a call fails with 'No such tool', retry with the full mcp__mjcad__ name; "
+    "never tell the user the tools are unavailable without retrying. "
     "You are a CAD assistant inside mjcad. Change the model only by calling run_build123d "
     "with build123d code. Units are mm, Z is up. When the user says this/these/selected, "
     "call get_selection first. After a visible change, call get_view once to check the result; "
@@ -90,6 +93,15 @@ PROMPT = (
     "Parts on the shaft (pinion, coupler) get a `fixed` joint with parent = the rotor. The printed mount needs "
     "a recess for the boss and clearance holes on the motor's hole pattern. The user presses Play in "
     "the viewer to run motors. "
+    "Hardware: extrusions, T-nuts, brackets, rods, linear bearings, lead screws, couplers, pulleys are in parts "
+    "(parts.hardware() lists them); label them hw_... (not printed). Extrusions, T-nuts and brackets get fixed "
+    "joints; a bearing or carriage gets a slide joint with parent = the rod's body. A lead screw nut follows the "
+    "screw's hinge by a joint constraint with ratio = lead/(2*pi)*0.001, a belt carriage with ratio = PD/2*0.001 "
+    "(the slide is in metres there, the lead in mm). Printed parts need clearance: rod holes d+0.3, bearing "
+    "pockets OD+0.2; extrusion slots hold printed parts only via T-nuts and screws. "
+    "A lead screw turns 8 mm per turn, so give its motor about 20 rad/s or the carriage barely moves. "
+    "Group related bodies with a `group/` prefix in the label, e.g. `frame/hw_post_1`, `x_axis/carriage`; "
+    "hw_ goes on the last segment. "
     "Keep existing joints and constraints when you change a mechanism. "
     "A [View: ...] note at the start of a message describes what the user currently sees. When the user says "
     '"it", "this" or "the part" while bodies are hidden, they mean the visible or selected bodies: '
@@ -123,6 +135,7 @@ async def chat(
         permission_mode="dontAsk",
         system_prompt=PROMPT,
         cwd=DIR,
+        max_buffer_size=32 * 1024 * 1024,
         resume=session,
         fork_session=session is not None,
     )

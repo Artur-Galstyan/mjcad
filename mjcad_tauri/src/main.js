@@ -2,27 +2,28 @@ import loadMujoco from "@mujoco/mujoco";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { API, fetchRetry } from "./api.js";
+import { API, fetchRetry, pill } from "./api.js";
 
 const MESH = 7, SLIDE = 2, HINGE = 3;
 
 /**
  * @typedef {import("@mujoco/mujoco").MjModel} MjModel
  * @typedef {import("@mujoco/mujoco").MjData} MjData
- * @typedef {{ type: "face" | "edge" | "body", index: number, label?: string }} Pick
- * @typedef {{ faces: { body: number, vertices: number[], triangles: number[] }[], edges: { body: number, points: number[] }[] }} Topo
- * @typedef {{ dof: number, adr: number, hinge: boolean, a: THREE.Vector3, ax: THREE.Vector3, e1: THREE.Vector3, e2: THREE.Vector3, from: number, prev: number, q0: number, acc: number, target: number }} Pin
+ * @typedef {{ type: "face" | "edge" | "vertex" | "body", index: number, label?: string }} Pick
+ * @typedef {{ faces: { body: number, vertices: number[], triangles: number[] }[], edges: { body: number, points: number[] }[], verts: { body: number, point: number[] }[] }} Topo
+ * @typedef {{ dof: number, adr: number, hinge: boolean, a: THREE.Vector3, ax: THREE.Vector3, e1: THREE.Vector3, e2: THREE.Vector3, drive: [number, number][], from: number, prev: number, q0: number, acc: number, target: number }} Pin
  */
 
 const mj = await loadMujoco();
 /** @type {MjModel | undefined} */ let model;
 /** @type {MjData | undefined} */ let data;
-/** @type {Topo} */ let topo = { faces: [], edges: [] };
+/** @type {Topo} */ let topo = { faces: [], edges: [], verts: [] };
 let version = 0;
 /** @type {(THREE.Mesh | null)[]} */ let objects = [];
 /** @type {THREE.Mesh[]} */ let faceMeshes = [];
 /** @type {THREE.LineSegments[]} */ let edgeLines = [];
 /** @type {THREE.LineSegments[]} */ let edgeHi = [];
+/** @type {THREE.Points[]} */ let vertHi = [];
 let dirty = true, until = 0;
 /** @type {Pick[]} */ let selection = [];
 /** @type {Pin | null} */ let pin = null;
@@ -31,8 +32,11 @@ let dirty = true, until = 0;
 /** @type {Set<string>} */ const hidden = new Set();
 let showBodies = true;
 let playing = false;
+/** @type {number[]} */ let speeds = [];
+let actKey = "";
 const playTip = /** @type {HTMLElement} */ (document.getElementById("play-tip"));
 const playBtn = /** @type {HTMLButtonElement} */ (document.getElementById("play"));
+playTip.classList.remove("hidden");
 let lastView = "";
 
 const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById("view"));
@@ -47,8 +51,6 @@ const PALETTE = [0x5b8db8, 0x9a9378, 0x7fa37f, 0x9a7fb0, 0xd6c19a, 0x4f9e9b, 0xc
 const matOpts = { side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 };
 const material = new THREE.MeshStandardMaterial({ color: PALETTE[0], roughness: 0.6, metalness: 0, ...matOpts });
 /** @type {Map<number, THREE.MeshStandardMaterial>} */ let bodyMat = new Map();
-const meshes = new THREE.Group();
-scene.add(meshes);
 
 // overlay groups are indexed by MuJoCo body id and follow the body pose, not the recentred geom.
 const overlay = new THREE.Group();
@@ -57,6 +59,7 @@ scene.add(overlay);
 const DARK = 0x222222, ORANGE = 0xff8800;
 const edgeMat = new THREE.LineBasicMaterial({ color: 0x333333, transparent: true, opacity: 0.6, toneMapped: false });
 const edgeSel = new THREE.LineBasicMaterial({ color: ORANGE, toneMapped: false });
+const vertSel = new THREE.PointsMaterial({ color: ORANGE, size: 8, sizeAttenuation: false, toneMapped: false, depthTest: false });
 const faceOpts = { toneMapped: false, side: THREE.DoubleSide, depthWrite: false, transparent: true,
   polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 };
 const faceMat = new THREE.MeshBasicMaterial({ ...faceOpts, opacity: 0, visible: false });
@@ -89,11 +92,26 @@ function refreshSelection() {
     bodies[body].add(l);
     return l;
   });
-  objects.forEach((o, i) => o && (o.material = ghost(model?.geom_bodyid[i]) ? ghostMat : bodyMat.get(model?.geom_bodyid[i] ?? 0) ?? material));
+  vertHi.forEach((p) => (p.removeFromParent(), p.geometry.dispose()));
+  /** @type {Map<number, number[]>} */
+  const vp = new Map();
+  for (const s of selection) if (s.type === "vertex") {
+    const v = topo.verts[s.index];
+    vp.set(v.body, [...(vp.get(v.body) ?? []), ...v.point]);
+  }
+  vertHi = [...vp].map(([body, pos]) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    const p = new THREE.Points(g, vertSel);
+    p.renderOrder = 2;
+    bodies[body].add(p);
+    return p;
+  });
+  objects.forEach((o, b) => o && (o.material = ghost(b) ? ghostMat : bodyMat.get(b) ?? material));
   for (const s of selection) {
     if (s.type === "face") faceMeshes[s.index].material = faceSel;
   }
-  renderBodies();
+  renderBodies(true);
   syncCaps();
   dirty = true;
 }
@@ -113,6 +131,7 @@ const bodiesBtn = /** @type {HTMLButtonElement} */ (document.getElementById("bod
 const ICONS = {
   eye: '<path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/>',
   off: '<path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" x2="22" y1="2" y2="22"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   focus: '<circle cx="12" cy="12" r="3"/><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/>',
 };
 /** @param {string} icon @param {string} label @param {boolean} on @param {() => void} fn */
@@ -125,40 +144,113 @@ function iconBtn(icon, label, on, fn) {
   b.onclick = (e) => (e.stopPropagation(), fn());
   return b;
 }
-function renderBodies() {
+/** @type {Set<string>} */ const collapsed = new Set();
+/** @type {({ group: string } | { label: string })[]} */ let visible = [];
+/** @type {HTMLElement[]} */ let rowEls = [];
+let cursor = 0, pendingZ = false;
+const groupOf = (/** @type {string} */ l) => l.slice(0, Math.max(0, l.lastIndexOf("/")));
+const leaf = (/** @type {string} */ l) => l.slice(l.lastIndexOf("/") + 1);
+const members = (/** @type {string} */ g) => list.filter((b) => groupOf(b.label) === g).map((b) => b.label);
+const isOnly = (/** @type {string[]} */ ls) => ls.every((l) => !hidden.has(l)) && hidden.size === list.length - ls.length;
+/** @param {string[]} ls */
+function toggleHide(ls) {
+  const off = ls.every((l) => hidden.has(l));
+  ls.forEach((l) => (off ? hidden.delete(l) : hidden.add(l)));
+  refreshSelection();
+}
+/** @param {string[]} ls */
+function isolate(ls) {
+  const only = isOnly(ls);
+  hidden.clear();
+  if (!only) list.forEach((b) => !ls.includes(b.label) && hidden.add(b.label));
+  refreshSelection();
+}
+/** @param {string} label @param {boolean} multi */
+function selectBody(label, multi) {
+  const hit = { type: /** @type {const} */ ("body"), index: list.find((b) => b.label === label)?.index ?? 0, label };
+  selection = multi ? (selection.some((s) => s.label === label) ? selection.filter((s) => s.label !== label) : [...selection, hit]) : [hit];
+  refreshSelection();
+}
+/** @param {Pick} s */
+const ownerBody = (s) => s.type === "face" ? topo.faces[s.index].body : s.type === "edge" ? topo.edges[s.index].body : s.type === "vertex" ? topo.verts[s.index].body : -1;
+const selLabels = () => [...new Set(selection.flatMap((s) => labelOf.get(ownerBody(s)) ?? s.label ?? []))];
+function markCursor() {
+  rowEls.forEach((r, i) => r.classList.toggle("ring-1", i === cursor && document.activeElement === bodiesCard));
+}
+/** @param {boolean} [scroll] */
+function renderBodies(scroll) {
   bodiesBtn.disabled = list.length < 2;
-  bodiesCard.classList.toggle("hidden", list.length < 2 || !showBodies);
+  const shown = list.length > 1 && showBodies;
+  bodiesCard.classList.toggle("hidden", !shown);
+  bodiesBtn.classList.toggle("btn-active", shown);
   const head = document.createElement("div");
   head.className = "flex items-center justify-between mb-1 h-6";
-  head.innerHTML = '<span class="text-xs font-semibold opacity-60">Bodies</span>';
+  head.innerHTML = '<span class="text-xs font-semibold opacity-60 flex-1">Bodies</span>';
   const all = document.createElement("button");
   all.className = "btn btn-ghost btn-xs" + (hidden.size ? "" : " invisible");
   all.textContent = "Show all";
   all.onclick = () => (hidden.clear(), refreshSelection());
-  head.append(all);
-  const rows = list.map(({ label, index }) => {
-    const off = hidden.has(label), only = !off && hidden.size === list.length - 1;
+  head.append(all, iconBtn(ICONS.x, "Hide panel", false, () => bodiesBtn.click()));
+  /** @type {Map<string, string[]>} */
+  const groups = new Map();
+  /** @type {({ group: string } | { label: string })[]} */
+  const top = [];
+  for (const { label } of list) {
+    const g = groupOf(label);
+    if (!g) top.push({ label });
+    else if (groups.has(g)) groups.get(g)?.push(label);
+    else (groups.set(g, [label]), top.push({ group: g }));
+  }
+  visible = top.flatMap((en) => "group" in en ? [en, ...(collapsed.has(en.group) ? [] : (groups.get(en.group) ?? []).map((label) => ({ label })))] : [en]);
+  cursor = Math.max(0, Math.min(cursor, visible.length - 1));
+  const sel = new Set(selLabels());
+  rowEls = visible.map((en, i) => {
+    const ls = "group" in en ? groups.get(en.group) ?? [] : [en.label];
+    const off = ls.every((l) => hidden.has(l)), picked = ls.some((l) => sel.has(l));
     const r = document.createElement("div");
-    r.className = "flex items-center gap-1 h-8 pl-2 rounded cursor-pointer" + (selection.some((s) => s.label === label) ? " bg-warning/60" : " hover:bg-base-200") + (off ? " opacity-50" : "");
+    r.className = "flex items-center gap-1 h-8 rounded cursor-pointer ring-primary " + ("group" in en ? "pl-2 font-semibold" : groupOf(en.label) ? "pl-6" : "pl-2")
+      + (picked && "label" in en ? " bg-warning/60" : " hover:bg-base-200") + (off ? " opacity-50" : "");
     const t = document.createElement("span");
     t.className = "truncate flex-1";
-    t.textContent = label;
+    t.textContent = "group" in en ? `${collapsed.has(en.group) ? "▸" : "▾"} ${en.group} (${ls.length})` : leaf(en.label);
     r.append(t,
-      iconBtn(off ? ICONS.off : ICONS.eye, off ? "Show" : "Hide", false, () => (off ? hidden.delete(label) : hidden.add(label), refreshSelection())),
-      iconBtn(ICONS.focus, only ? "Show all" : "Isolate", only, () => {
-        hidden.clear();
-        if (!only) list.forEach((b) => b.label !== label && hidden.add(b.label));
-        refreshSelection();
-      }));
+      iconBtn(off ? ICONS.off : ICONS.eye, off ? "Show" : "Hide", false, () => toggleHide(ls)),
+      iconBtn(ICONS.focus, isOnly(ls) ? "Show all" : "Isolate", isOnly(ls), () => isolate(ls)));
     r.onclick = (e) => {
-      const hit = { type: /** @type {const} */ ("body"), index, label };
-      selection = e.shiftKey || e.metaKey ? (selection.some((s) => s.label === label) ? selection.filter((s) => s.label !== label) : [...selection, hit]) : [hit];
-      refreshSelection();
+      cursor = i;
+      if ("group" in en) (collapsed.has(en.group) ? collapsed.delete(en.group) : collapsed.add(en.group), renderBodies());
+      else selectBody(en.label, e.shiftKey || e.metaKey);
     };
     return r;
   });
-  bodiesCard.replaceChildren(head, ...rows);
+  bodiesCard.replaceChildren(head, ...rowEls);
+  markCursor();
+  if (scroll) (document.activeElement === bodiesCard ? rowEls[cursor] : rowEls.find((_, i) => { const en = visible[i]; return "label" in en && sel.has(en.label); }))?.scrollIntoView({ block: "nearest" });
 }
+bodiesCard.tabIndex = 0;
+bodiesCard.classList.add("outline-none");
+bodiesCard.addEventListener("focus", markCursor);
+bodiesCard.addEventListener("blur", markCursor);
+const vimOff = () => localStorage.getItem("mjcad.vim") === "0";
+bodiesCard.addEventListener("keydown", (e) => {
+  if (vimOff() || e.ctrlKey || e.metaKey || e.altKey) return;
+  const en = visible[cursor];
+  const group = en && "group" in en ? en.group : null;
+  const ls = !en ? [] : group !== null ? members(group) : [/** @type {{ label: string }} */ (en).label];
+  const z = pendingZ;
+  pendingZ = false;
+  const toggleGroup = () => group !== null && (collapsed.has(group) ? collapsed.delete(group) : collapsed.add(group), renderBodies(true));
+  if (e.key === "j" || e.key === "k") (cursor += e.key === "j" ? 1 : -1, renderBodies(true));
+  else if (e.key === "Enter" && group === null && en) selectBody(ls[0], e.shiftKey);
+  else if (e.key === "x") toggleHide(ls);
+  else if (e.key === "o") isolate(ls);
+  else if (e.key === "z") pendingZ = true;
+  else if (e.key === " " || (e.key === "a" && z)) toggleGroup();
+  else if (e.key === "Escape") bodiesCard.blur();
+  else if (e.key === "B") (bodiesBtn.click(), bodiesCard.blur());
+  else return;
+  e.preventDefault();
+});
 bodiesBtn.onclick = () => ((showBodies = !showBodies), renderBodies());
 addEventListener("mjcad:project", () => hidden.clear());
 
@@ -203,8 +295,7 @@ function buildCaps() {
   if (!section) return;
   /** @type {Map<number, number>} */
   const order = new Map();
-  objects.forEach((o, i) => {
-    const b = model?.geom_bodyid[i] ?? 0;
+  objects.forEach((o, b) => {
     if (!o) return;
     if (!order.has(b)) {
       order.set(b, order.size);
@@ -243,7 +334,7 @@ function applySection() {
   secBtn.classList.toggle("btn-active", !!section);
   secCard.classList.toggle("hidden", !section);
   const c = section ? [plane] : null;
-  for (const m of [material, ghostMat, edgeMat, edgeSel, edgeGhost, faceMat, faceSel, ...bodyMat.values()]) m.clippingPlanes = c;
+  for (const m of [material, ghostMat, edgeMat, edgeSel, vertSel, edgeGhost, faceMat, faceSel, ...bodyMat.values()]) m.clippingPlanes = c;
   buildCaps();
   if (section) {
     const lo = modelBox.min.getComponent(section.axis), hi = modelBox.max.getComponent(section.axis);
@@ -272,6 +363,48 @@ secRange.oninput = () => {
 };
 addEventListener("mjcad:project", () => ((section = null), applySection()));
 
+const motorCard = document.createElement("div");
+motorCard.className = "hidden self-start flex flex-col gap-1 rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-2 text-xs";
+secCard.after(motorCard);
+/** @param {MjModel} m */
+function buildMotors(m) {
+  const def = Array.from({ length: m.nu }, (_, i) => m.actuator_user[i * m.nuser_actuator]);
+  const names = def.map((_, i) => nameAt(m.name_actuatoradr[i]) || "motor " + (i + 1));
+  const key = [...names, ...def].join();
+  if (key !== actKey) (actKey = key, (speeds = def));
+  motorCard.classList.toggle("hidden", !m.nu);
+  motorCard.replaceChildren(...def.map((d, i) => {
+    const max = Math.abs(d) * 3 || 10;
+    const row = document.createElement("label");
+    row.className = "flex items-center gap-2";
+    const name = document.createElement("span");
+    name.className = "w-20 truncate";
+    name.title = names[i];
+    name.textContent = names[i].replace(/^.*[/:]/, "").replace(/^hw_/, "").replace(/_(shaft|rotor)$/, "");
+    const slide = model?.jnt_type[m.actuator_trnid[i * 2]] === SLIDE;
+    const unit = slide ? "mm/s" : "rad/s";
+    const val = document.createElement("span");
+    val.className = "w-20 text-right tabular-nums";
+    const r = document.createElement("input");
+    r.type = "range";
+    r.className = "range range-xs range-primary w-32";
+    r.min = String(-max);
+    r.max = String(max);
+    r.step = String(max / 100);
+    r.value = String(speeds[i]);
+    const show = () => (val.textContent = `${Math.round(speeds[i] * (slide ? 1000 : 1) * 100) / 100} ${unit}`);
+    r.oninput = () => {
+      speeds[i] = Number(r.value);
+      if (playing && data) data.ctrl[i] = speeds[i];
+      show();
+      dirty = true;
+    };
+    show();
+    row.append(name, r, val);
+    return row;
+  }));
+}
+
 function update() {
   if (!data) return;
   const bp = data.xpos, br = data.xmat;
@@ -285,18 +418,6 @@ function update() {
     );
     g.matrixWorldNeedsUpdate = true;
   });
-  const xpos = data.geom_xpos, xmat = data.geom_xmat;
-  objects.forEach((obj, i) => {
-    if (!obj) return;
-    const p = i * 3, r = i * 9;
-    obj.matrix.set(
-      xmat[r], xmat[r + 1], xmat[r + 2], xpos[p],
-      xmat[r + 3], xmat[r + 4], xmat[r + 5], xpos[p + 1],
-      xmat[r + 6], xmat[r + 7], xmat[r + 8], xpos[p + 2],
-      0, 0, 0, 1,
-    );
-    obj.matrixWorldNeedsUpdate = true;
-  });
 }
 
 /** @param {THREE.Object3D} group */
@@ -305,11 +426,13 @@ function clear(group) {
   group.clear();
 }
 
-/** @param {number} b */
-function bodyName(b) {
-  const a = model?.name_bodyadr[b], n = model?.names;
+/** @param {number} a */
+function nameAt(a) {
+  const n = model?.names;
   return new TextDecoder().decode(n.subarray(a, n.indexOf(0, a)));
 }
+/** @param {number} b */
+const bodyName = (b) => nameAt(model?.name_bodyadr[b]);
 
 /** @param {MjModel} m */
 const layout = (m) => [m.nbody, m.njnt, m.neq, ...m.jnt_type, ...m.jnt_bodyid, ...m.jnt_axis, ...m.jnt_pos].join();
@@ -319,12 +442,12 @@ addEventListener("mjcad:project", () => (reframe = true));
 
 /** @param {boolean} first */
 async function load(first) {
-  const spinner = document.getElementById("loading");
-  spinner?.classList.remove("hidden");
+  pill("load", "Downloading model…");
   try {
     await loadInner(first);
   } finally {
-    spinner?.classList.add("hidden");
+    pill("load", null);
+    pill("open", null);
   }
 }
 
@@ -334,7 +457,8 @@ async function loadInner(first) {
     fetchRetry("model.mjb", (r) => r.arrayBuffer()),
     fetchRetry("topology.json", (r) => r.json()),
   ]);
-  topo = t;
+  pill("load", "Loading");
+  topo = { verts: [], ...t };
   const vfs = new mj.MjVFS();
   vfs.addBuffer("model.mjb", new Uint8Array(mjb));
   setPlay(false);
@@ -345,13 +469,13 @@ async function loadInner(first) {
   model = mj.MjModel.from_binary_path("model.mjb", vfs);
   vfs.delete();
   data = new mj.MjData(model);
-  playTip.classList.toggle("hidden", model.nu === 0);
+  playBtn.disabled = !model.nu;
+  buildMotors(model);
   if (kept?.key === layout(model)) {
     data.qpos.set(kept.qpos);
     data.qvel.set(kept.qvel);
   }
   mj.mj_kinematics(model, data);
-  clear(meshes);
   clear(overlay);
   bodies = Array.from({ length: model.nbody }, () => {
     const g = new THREE.Group();
@@ -359,26 +483,36 @@ async function loadInner(first) {
     overlay.add(g);
     return g;
   });
+  // one merged mesh per body, baked into the body frame; hoist the wasm arrays (each property read copies)
+  const { geom_type: gt, geom_group: gg, geom_dataid: gd, geom_bodyid: gb, geom_pos: gp, geom_quat: gq,
+    mesh_vert: mv, mesh_face: mf, mesh_vertadr: va, mesh_faceadr: fa, mesh_facenum: fn } = model;
+  const isMesh = (/** @type {number} */ i) => gt[i] === MESH && gg[i] !== 3;
+  /** @type {Map<number, { p: Float32Array, o: number }>} */
+  const buf = new Map();
+  for (let i = 0; i < model.ngeom; i++) if (isMesh(i)) {
+    const n = fn[gd[i]] * 9, b = buf.get(gb[i]);
+    if (b) b.p = new Float32Array(b.p.length + n);
+    else buf.set(gb[i], { p: new Float32Array(n), o: 0 });
+  }
+  const q = new THREE.Quaternion(), off = new THREE.Vector3(), v = new THREE.Vector3();
+  for (let i = 0; i < model.ngeom; i++) if (isMesh(i)) {
+    const id = gd[i], b = /** @type {{ p: Float32Array, o: number }} */ (buf.get(gb[i]));
+    q.set(gq[i * 4 + 1], gq[i * 4 + 2], gq[i * 4 + 3], gq[i * 4]);
+    off.fromArray(gp, i * 3);
+    for (let k = fa[id] * 3; k < (fa[id] + fn[id]) * 3; k++, b.o += 3) {
+      const a = (va[id] + mf[k]) * 3;
+      v.set(mv[a], mv[a + 1], mv[a + 2]).applyQuaternion(q).add(off).toArray(b.p, b.o);
+    }
+  }
   objects = [];
-  for (let i = 0; i < model.ngeom; i++) {
-    if (model.geom_type[i] !== MESH || model.geom_group[i] === 3) {
-      objects.push(null);
-      continue;
-    }
-    const id = model.geom_dataid[i];
-    const v = model.mesh_vertadr[id], f = model.mesh_faceadr[id];
-    const pos = [];
-    for (let k = f * 3; k < (f + model.mesh_facenum[id]) * 3; k++) {
-      const a = (v + model.mesh_face[k]) * 3;
-      pos.push(model.mesh_vert[a], model.mesh_vert[a + 1], model.mesh_vert[a + 2]);
-    }
+  for (const [body, { p }] of buf) {
     const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    geometry.setAttribute("position", new THREE.BufferAttribute(p, 3));
     geometry.computeVertexNormals();
     const mesh = new THREE.Mesh(geometry, material);
     mesh.matrixAutoUpdate = false;
-    objects.push(mesh);
-    meshes.add(mesh);
+    objects[body] = mesh;
+    bodies[body].add(mesh);
   }
   faceMeshes = topo.faces.map((f) => {
     const g = new THREE.BufferGeometry();
@@ -404,27 +538,26 @@ async function loadInner(first) {
     return l;
   });
   edgeHi = [];
+  vertHi = [];
   labelOf = new Map();
-  objects.forEach((o, i) => {
-    const b = model?.geom_bodyid[i];
-    if (o && b && !labelOf.has(b)) labelOf.set(b, bodyName(b));
-  });
+  objects.forEach((o, b) => o && b && labelOf.set(b, bodyName(b)));
   const order = [...new Set(topo.faces.map((f) => f.body))];
   list = [...labelOf].map(([id, label]) => ({ label, index: order.indexOf(id) })).sort((a, b) => a.index - b.index);
   const known = new Set(list.map((b) => b.label));
   for (const h of hidden) if (list.length < 2 || !known.has(h)) hidden.delete(h);
   bodyMat.forEach((m) => m.dispose());
   bodyMat = new Map(list.length ? [...labelOf].map(([id, label]) => {
-    const hw = label.startsWith("hw_");
+    const hw = leaf(label).startsWith("hw_");
     return [id, new THREE.MeshStandardMaterial({ color: hw ? 0xaab2ba : PALETTE[order.indexOf(id) % PALETTE.length],
       roughness: hw ? 0.35 : 0.6, metalness: hw ? 0.8 : 0, ...matOpts })];
   }) : []);
-  objects.forEach((o, i) => o && (o.material = bodyMat.get(model?.geom_bodyid[i] ?? 0) ?? material));
+  objects.forEach((o, b) => o && (o.material = bodyMat.get(b) ?? material));
   selection = [];
   refreshSelection();
   update();
   const box = new THREE.Box3();
-  for (const obj of objects) if (obj) { obj.updateMatrixWorld(); box.expandByObject(obj); }
+  overlay.updateMatrixWorld(true);
+  for (const obj of objects) if (obj) box.expandByObject(obj);
   modelBox = box;
   secBtn.disabled = box.isEmpty();
   if (box.isEmpty()) section = null;
@@ -435,10 +568,15 @@ async function loadInner(first) {
   }
   if (!first && !reframe) return;
   reframe = false;
-  const center = box.getCenter(new THREE.Vector3());
-  const size = box.getSize(new THREE.Vector3()).length();
+  fit();
+}
+
+function fit() {
+  const center = modelBox.getCenter(new THREE.Vector3());
+  const size = modelBox.getSize(new THREE.Vector3()).length();
   controls.target.copy(center);
   camera.position.copy(center).add(new THREE.Vector3(size, -size, size * 0.7).multiplyScalar(3));
+  dirty = true;
 }
 
 const events = new EventSource(API + "events");
@@ -454,6 +592,7 @@ events.addEventListener("version", (e) => {
     dispatchEvent(new Event("mjcad:version"));
   });
 });
+events.addEventListener("progress", (e) => pill("progress", e.data));
 events.addEventListener("status", (e) => dispatchEvent(new CustomEvent("mjcad:status", { detail: e.data })));
 events.addEventListener("snapshot", () => { queue = queue.then(() => {
   renderer.render(scene, camera);
@@ -501,7 +640,7 @@ resize();
 function setPlay(on) {
   playing = on && !!model?.nu;
   if (data && model) {
-    for (let i = 0; i < model.nu; i++) data.ctrl[i] = playing ? model.actuator_user[i * model.nuser_actuator] : 0;
+    for (let i = 0; i < model.nu; i++) data.ctrl[i] = playing ? speeds[i] : 0;
     if (!playing) data.qvel.fill(0);
   }
   document.getElementById("play-icon")?.classList.toggle("hidden", playing);
@@ -510,10 +649,53 @@ function setPlay(on) {
 }
 addEventListener("mjcad:project", () => setPlay(false));
 playBtn.onclick = () => (setPlay(!playing), playBtn.blur());
+const STEP = Math.PI / 18;
+/** @param {THREE.Vector3} axis @param {number} a */
+function orbit(axis, a) {
+  const o = camera.position.clone().sub(controls.target).applyAxisAngle(axis, a);
+  camera.position.copy(controls.target).add(o);
+}
+/** @param {number} x @param {number} y */
+function pan(x, y) {
+  const d = camera.position.distanceTo(controls.target) * 0.1;
+  const v = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).multiplyScalar(x * d)
+    .addScaledVector(new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1), y * d);
+  camera.position.add(v);
+  controls.target.add(v);
+}
+/** @param {number} k */
+const zoom = (k) => camera.position.sub(controls.target).multiplyScalar(k).add(controls.target);
+const tilt = () => camera.up.clone().cross(camera.position.clone().sub(controls.target)).normalize();
+/** @type {Record<string, () => void>} */
+const keys = {
+  h: () => orbit(camera.up, -STEP), l: () => orbit(camera.up, STEP),
+  j: () => orbit(tilt(), STEP), k: () => orbit(tilt(), -STEP),
+  H: () => pan(-1, 0), L: () => pan(1, 0), J: () => pan(0, -1), K: () => pan(0, 1),
+  "+": () => zoom(0.85), "=": () => zoom(0.85), "-": () => zoom(1 / 0.85),
+  f: () => !modelBox.isEmpty() && fit(),
+  Escape: () => ((selection = []), refreshSelection()),
+  b: () => {
+    if (list.length < 2) return;
+    showBodies = true;
+    renderBodies();
+    const sel = new Set(selLabels());
+    cursor = Math.max(0, visible.findIndex((v) => "label" in v && sel.has(v.label)));
+    bodiesCard.focus();
+    renderBodies(true);
+  },
+  x: () => selLabels().length && toggleHide(selLabels()),
+  o: () => selLabels().length && isolate(selLabels()),
+  s: () => secBtn.click(),
+  B: () => bodiesBtn.click(),
+  " ": () => model?.nu && setPlay(!playing),
+};
 addEventListener("keydown", (e) => {
-  if (e.code !== "Space" || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement || e.target instanceof HTMLButtonElement || !model?.nu) return;
+  if ((vimOff() && e.key !== " ") || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || (e.target instanceof Element && e.target.closest("input,textarea,select,button,[contenteditable],#bodies"))) return;
+  const f = Object.hasOwn(keys, e.key) && keys[e.key];
+  if (!f) return;
   e.preventDefault();
-  setPlay(!playing);
+  f();
+  dirty = true;
 });
 
 function step() {
@@ -521,7 +703,7 @@ function step() {
   const dt = model.opt.timestep, n = Math.max(1, Math.round(1 / 60 / dt));
   const dq = pin ? (pin.target - data.qpos[pin.adr]) / n : 0;
   for (let i = 0; i < n; i++) {
-    if (pin) data.qvel[pin.dof] = dq / dt;
+    if (pin) for (const [d, k] of pin.drive) data.qvel[d] = (k * dq) / dt;
     mj.mj_step(model, data);
   }
   mj.mj_kinematics(model, data);
@@ -569,6 +751,21 @@ function jointValue(p, e) {
   const w = origin.clone().sub(p.a), b = direction.dot(p.ax), den = 1 - b * b;
   return den < 1e-6 ? null : (p.ax.dot(w) - b * direction.dot(w)) / den;
 }
+/** Dofs and velocity ratios that follow joint j through joint equalities (q1 = r * q2), transitively.
+ * @param {MjModel} m @param {MjData} d @param {number} j @returns {[number, number][]} */
+function coupled(m, d, j) {
+  const { eq_type, eq_obj1id: o1, eq_obj2id: o2, eq_data, jnt_dofadr } = m;
+  const k = new Map([[j, 1]]), todo = [j];
+  for (const a of todo) for (let e = 0; e < m.neq; e++) {
+    const r = eq_data[e * mj.mjNEQDATA + 1];
+    if (eq_type[e] !== mj.mjtEq.mjEQ_JOINT.value || !d.eq_active[e] || !r) continue;
+    const [from, to, ratio] = o1[e] === a ? [o1[e], o2[e], 1 / r] : o2[e] === a ? [o2[e], o1[e], r] : [];
+    if (to === undefined || k.has(to)) continue;
+    k.set(to, /** @type {number} */ (k.get(from)) * ratio);
+    todo.push(to);
+  }
+  return [...k].map(([i, x]) => [jnt_dofadr[i], x]);
+}
 /** @param {PointerEvent} e @returns {Pin | null} */
 function startPin(e) {
   if (!model || !data) return null;
@@ -585,13 +782,58 @@ function startPin(e) {
     const e1 = ax.clone().cross(Math.abs(ax.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0)).normalize();
     const adr = model.jnt_qposadr[j], q0 = data.qpos[adr];
     /** @type {Pin} */
-    const p = { dof: model.jnt_dofadr[j], adr, hinge: t === HINGE, a, ax, e1, e2: ax.clone().cross(e1), from: 0, prev: 0, q0, acc: 0, target: q0 };
+    const p = { dof: model.jnt_dofadr[j], adr, drive: coupled(model, data, j), hinge: t === HINGE, a, ax, e1, e2: ax.clone().cross(e1), from: 0, prev: 0, q0, acc: 0, target: q0 };
     const v = jointValue(p, e);
     if (v === null) return null;
     p.from = p.prev = v;
     return p;
   }
   return null;
+}
+/** @type {{ x: number, y: number, body: number, level: number, sel: Pick[] } | null} */
+let drill = null;
+const TOL = 8;
+/** Pixel distance from the pointer to a point or polyline of a body, Infinity if clipped.
+ * @param {PointerEvent} e @param {number} body @param {number[]} p @param {boolean} line */
+function pxDist(e, body, p, line) {
+  const r = canvas.getBoundingClientRect(), v = new THREE.Vector3();
+  /** @type {([number, number] | null)[]} */
+  const s = [];
+  for (let i = 0; i < p.length; i += 3) {
+    v.set(p[i], p[i + 1], p[i + 2]).applyMatrix4(bodies[body].matrixWorld);
+    const ok = kept(v);
+    v.project(camera);
+    s.push(ok ? [((v.x + 1) / 2) * r.width + r.left, ((1 - v.y) / 2) * r.height + r.top] : null);
+  }
+  let best = Infinity;
+  s.forEach((a, i) => {
+    const b = line ? s[i + 1] : a;
+    if (!a || !b) return;
+    const dx = b[0] - a[0], dy = b[1] - a[1], px = e.clientX - a[0], py = e.clientY - a[1];
+    const t = dx || dy ? THREE.MathUtils.clamp((px * dx + py * dy) / (dx * dx + dy * dy), 0, 1) : 0;
+    best = Math.min(best, Math.hypot(px - t * dx, py - t * dy));
+  });
+  return best;
+}
+/** @template {{ body: number }} T @param {PointerEvent} e @param {number} body @param {T[]} arr @param {(t: T) => number[]} pts @param {boolean} line */
+function nearest(e, body, arr, pts, line) {
+  let best = TOL, k = -1;
+  arr.forEach((t, i) => {
+    const d = t.body === body && pxDist(e, body, pts(t), line);
+    if (d !== false && d < best) (best = d, (k = i));
+  });
+  return k;
+}
+/** Pick at a level (0 face, 1 edge, 2 vertex, 3 body) for the body under the cursor.
+ * @param {number} lv @param {number} body @param {number} fi @param {PointerEvent} e @returns {Pick | null} */
+function candidate(lv, body, fi, e) {
+  const face = fi >= 0 && topo.faces[fi].body === body ? fi : -1;
+  /** @type {Pick["type"][]} */
+  const types = ["face", "edge", "vertex"];
+  const index = [() => face, () => nearest(e, body, topo.edges, (t) => t.points, true), () => nearest(e, body, topo.verts, (t) => t.point, false), () => -1][lv]();
+  if (lv < 3) return index >= 0 ? { type: types[lv], index } : null;
+  const label = labelOf.get(body);
+  return label ? { type: "body", index: list.find((b) => b.label === label)?.index ?? 0, label } : face >= 0 ? { type: "face", index: face } : null;
 }
 canvas.addEventListener("pointerdown", (e) => {
   down = [e.clientX, e.clientY];
@@ -648,6 +890,7 @@ canvas.addEventListener("pointerup", (e) => {
     };
     topo.faces.forEach((f, i) => !ghost(f.body) && inside(f.vertices, f.body) && add("face", i));
     topo.edges.forEach((e, i) => !ghost(e.body) && inside(e.points, e.body) && add("edge", i));
+    topo.verts.forEach((p, i) => !ghost(p.body) && inside(p.point, p.body) && add("vertex", i));
     refreshSelection();
   }
   if (drag) return;
@@ -656,15 +899,28 @@ canvas.addEventListener("pointerup", (e) => {
   overlay.updateMatrixWorld(true);
   const face = pick(raycaster.intersectObjects(live(faceMeshes, topo.faces)));
   const edge = pick(raycaster.intersectObjects(edgeLines.filter((l) => !ghost(l.userData.body))));
+  const fi = face ? faceMeshes.indexOf(/** @type {THREE.Mesh} */ (face.object)) : -1;
+  const body = edge && (!face || edge.distance <= face.distance + raycaster.params.Line.threshold)
+    ? topo.edges[edge.object.userData.ids[(edge.index ?? 0) / 2]].body
+    : fi >= 0 ? topo.faces[fi].body : -1;
+  if (body < 0) {
+    if (!e.shiftKey) selection = [];
+    drill = null;
+    refreshSelection();
+    return;
+  }
+  const lv0 = drill?.level ?? 3;
+  const again = !e.shiftKey && drill?.sel === selection && selection.length === 1 && drill.body === body && Math.hypot(e.clientX - drill.x, e.clientY - drill.y) < 6;
+  const order = e.shiftKey ? [lv0, 3] : again ? [1, 2, 3, 4].map((k) => (lv0 + k) % 4) : [3];
   /** @type {Pick | null} */
   let hit = null;
-  if (edge && (!face || edge.distance <= face.distance + raycaster.params.Line.threshold))
-    hit = { type: "edge", index: edge.object.userData.ids[(edge.index ?? 0) / 2] };
-  else if (face) hit = { type: "face", index: faceMeshes.indexOf(/** @type {THREE.Mesh} */ (face.object)) };
+  let level = 3;
+  for (const l of order) if ((hit = candidate(l, body, fi, e))) { level = l; break; }
   /** @param {Pick} s */
   const same = (s) => hit && s.type === hit.type && s.index === hit.index;
   if (e.shiftKey) {
     if (hit) selection = selection.some(same) ? selection.filter((s) => !same(s)) : [...selection, hit];
   } else selection = hit ? [hit] : [];
+  drill = hit ? { x: e.clientX, y: e.clientY, body, level, sel: selection } : null;
   refreshSelection();
 });
