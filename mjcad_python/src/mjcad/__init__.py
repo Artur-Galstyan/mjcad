@@ -41,11 +41,11 @@ from bd_warehouse import (
 from build123d import Box, Mesher, export_brep, export_step, export_stl, import_brep
 from mcp.server.mcpserver import Context, Image, MCPServer
 from OCP.BRep import BRep_Tool
-from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRepTools import BRepTools
 from OCP.GCPnts import GCPnts_QuasiUniformDeflection
-from OCP.GeomAbs import GeomAbs_Line
+from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Cylinder, GeomAbs_Line, GeomAbs_Plane
 from OCP.TopAbs import TopAbs_Orientation
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Iterator
@@ -54,11 +54,13 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from mjcad import parts
 from mjcad.chat import DIR, ChatError, chat
+from mjcad.printers import CATALOG
 
 logging.getLogger("build123d").setLevel(logging.WARNING)
 logging.getLogger().setLevel(logging.WARNING)
 
 server = MCPServer("mjcad")
+TOPO_V = 3
 DIR.mkdir(exist_ok=True)
 db = sqlite3.connect(DIR / "mjcad.db", check_same_thread=False)
 db.executescript(
@@ -70,10 +72,15 @@ for col, typ in (
     ("topo", "BLOB"),
     ("mech", "BLOB"),
     ("images", "TEXT"),
+    ("name", "TEXT"),
 ):
     if col not in [r[1] for r in db.execute("PRAGMA table_info(nodes)")]:
         db.execute(f"ALTER TABLE nodes ADD COLUMN {col} {typ}")
 db.execute("UPDATE nodes SET mech='{}', mjb=NULL, topo=NULL WHERE mech IS NULL")
+row = db.execute("SELECT value FROM state WHERE key='topo_v'").fetchone()
+if not row or row[0] != str(TOPO_V):
+    db.execute("UPDATE nodes SET topo=NULL")
+    db.execute("INSERT OR REPLACE INTO state VALUES('topo_v', ?)", (str(TOPO_V),))
 db.commit()
 
 
@@ -135,8 +142,13 @@ current = int(db.execute("SELECT value FROM state WHERE key='current'").fetchone
 part, mech = load(current)
 row = db.execute("SELECT value FROM state WHERE key='hw_collision'").fetchone()
 hw_collision = row[0] if row else "simple"
+row = db.execute("SELECT value FROM state WHERE key='printers'").fetchone()
+printers: list[str] = json.loads(row[0]) if row else []
+row = db.execute("SELECT value FROM state WHERE key='send_printers'").fetchone()
+send_printers = row[0] == "1" if row else False
 selection: list[dict] = []
 hidden: list[str] = []
+seen = ""
 
 
 @dataclass
@@ -398,6 +410,16 @@ def pack(m: mujoco.MjModel) -> bytes:
     return buf.tobytes()
 
 
+def topo(p: build123d.Shape, mech: dict) -> bytes:
+    names = labels(p)
+    shapes = list(p.children) if names else [p]
+    order = check(names, mech)
+    if not p.solids():
+        return b'{"faces": [], "edges": [], "verts": []}'
+    ids = [(order or ["part"]).index(n) + 1 for n in names or ["part"]]
+    return topology(p, shapes, ids)
+
+
 def build(
     p: build123d.Shape, mech: dict, note: Callable[[str], None] = lambda _: None
 ) -> tuple[bytes, bytes]:
@@ -406,7 +428,7 @@ def build(
     order = check(names, mech)
     if not p.solids():
         m = mujoco.MjModel.from_xml_string(mjcf([], [], mech, []))
-        return pack(m), b'{"faces": [], "edges": [], "verts": []}'
+        return pack(m), topo(p, mech)
     nm, od = names or ["part"], order or ["part"]
     movable = any(j.get("type", "fixed") != "fixed" for j in mech["joints"].values())
     coarse = [hw_collision == "simple" and is_hw(n) for n in nm]
@@ -451,8 +473,7 @@ def build(
                 skip.append(pair)
         m = mujoco.MjModel.from_xml_string(mjcf(nm, od, mech, hs, skip), files)
     note("Preparing selection")
-    ids = [(order or ["part"]).index(n) + 1 for n in names or ["part"]]
-    return pack(m), topology(p, shapes, ids)
+    return pack(m), topo(p, mech)
 
 
 def topology(
@@ -472,20 +493,37 @@ def topology(
             else:
                 q = GCPnts_QuasiUniformDeflection(c, tol)
                 pts = [q.Value(i) for i in range(1, q.NbPoints() + 1)]
-            edges.append(
-                {
-                    "body": body,
-                    "points": [
-                        round(v * 0.001, 6) for q in pts for v in (q.X(), q.Y(), q.Z())
-                    ],
-                }
-            )
+            edge = {
+                "body": body,
+                "points": [
+                    round(v * 0.001, 6) for q in pts for v in (q.X(), q.Y(), q.Z())
+                ],
+            }
+            if c.GetType() == GeomAbs_Circle:
+                k = c.Circle()
+                edge["circle"] = circle(
+                    k.Location().Coord(), k.Axis().Direction(), k.Radius()
+                )
+            edge["length"] = round(e.length * 0.001, 6)
+            edges.append(edge)
     verts = [
         {"body": body, "point": [round(c * 0.001, 6) for c in (v.X, v.Y, v.Z)]}
         for body, s in zip(ids, shapes, strict=True)
         for v in s.vertices()
     ]
     return json.dumps({"faces": faces, "edges": edges, "verts": verts}).encode()
+
+
+def m6(*v: float) -> list[float]:
+    return [round(c * 0.001, 6) for c in v]
+
+
+def circle(o: Sequence[float], d: Any, r: float) -> dict:
+    return {
+        "center": m6(*o),
+        "axis": [round(c, 6) for c in (d.X(), d.Y(), d.Z())],
+        "r": m6(r)[0],
+    }
 
 
 def face(f: build123d.Face, body: int) -> dict:
@@ -496,7 +534,7 @@ def face(f: build123d.Face, body: int) -> dict:
     t = loc.Transformation()
     pts = [tri.Node(i).Transformed(t) for i in range(1, tri.NbNodes() + 1)]
     flip = f.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-    return {
+    out = {
         "body": body,
         "vertices": [round(c * 0.001, 6) for q in pts for c in (q.X(), q.Y(), q.Z())],
         "triangles": [
@@ -505,6 +543,41 @@ def face(f: build123d.Face, body: int) -> dict:
             for k in ((1, 3, 2) if flip else (1, 2, 3))
         ],
     }
+    sf = BRepAdaptor_Surface(f.wrapped)
+    if sf.GetType() == GeomAbs_Cylinder:
+        a = sf.Cylinder().Axis()
+        o, d, c = a.Location(), a.Direction(), f.bounding_box().center()
+        t = (c.X - o.X()) * d.X() + (c.Y - o.Y()) * d.Y() + (c.Z - o.Z()) * d.Z()
+        o = (o.X() + t * d.X(), o.Y() + t * d.Y(), o.Z() + t * d.Z())
+        out["circle"] = circle(o, d, sf.Cylinder().Radius())
+    elif sf.GetType() == GeomAbs_Plane:
+        n, c = sf.Plane().Axis().Direction(), f.center()
+        k = -1 if flip else 1
+        out["plane"] = {
+            "point": m6(c.X, c.Y, c.Z),
+            "normal": [round(k * c, 6) for c in (n.X(), n.Y(), n.Z())],
+        }
+        out["loops"] = [loop(w) for w in f.inner_wires()]
+    return out
+
+
+def loop(w: build123d.Wire) -> dict:
+    cs = [BRepAdaptor_Curve(e.wrapped) for e in w.edges()]
+    if all(c.GetType() == GeomAbs_Circle for c in cs):
+        k = cs[0].Circle()
+        c0, r0 = k.Location().Coord(), k.Radius()
+        if all(
+            c.Circle().Radius() == r0 and c.Circle().Location().Coord() == c0
+            for c in cs
+        ):
+            return {"circle": circle(c0, k.Axis().Direction(), r0)}
+    pts = []
+    for c in cs:
+        t0, t1 = c.FirstParameter(), c.LastParameter()
+        pts.append(c.Value(t0))
+        if c.GetType() != GeomAbs_Line:
+            pts.append(c.Value((t0 + t1) / 2))
+    return {"pts": [round(v * 0.001, 6) for q in pts for v in (q.X(), q.Y(), q.Z())]}
 
 
 build_lock = asyncio.Lock()
@@ -536,7 +609,16 @@ async def artifacts() -> tuple[bytes, bytes]:
             row = db.execute(
                 "SELECT mjb, topo FROM nodes WHERE id=?", (cur,)
             ).fetchone()
-        if not row or row[0] is None or row[1] is None:
+        if row and row[0] is not None and row[1] is None:
+            try:
+                reporter(cur)("Preparing selection")
+                row = (row[0], await asyncio.to_thread(topo, p, m))
+            finally:
+                reporter(cur)("")
+            if version == ver:
+                db.execute("UPDATE nodes SET topo=? WHERE id=?", (row[1], cur))
+                db.commit()
+        elif not row or row[0] is None:
             try:
                 row = await asyncio.to_thread(build, p, m, reporter(cur))
             finally:
@@ -550,9 +632,16 @@ async def artifacts() -> tuple[bytes, bytes]:
 
 
 def switch(i: int) -> None:
-    global part, mech, current, selection, hidden, version, built, dirty
+    global part, mech, current, selection, hidden, seen, version, built, dirty
     current = i
-    (part, mech), selection, hidden, built, dirty = load(i), [], [], None, False
+    (part, mech), selection, hidden, seen, built, dirty = (
+        load(i),
+        [],
+        [],
+        "",
+        None,
+        False,
+    )
     set_current(i)
     version += 1
 
@@ -571,23 +660,77 @@ async def topology_route(_request: object) -> Response:
 
 @server.custom_route("/settings", methods=["GET"])
 async def get_settings(_request: object) -> Response:
-    return JSONResponse({"hw_collision": hw_collision}, headers=CORS)
+    return JSONResponse(
+        {
+            "hw_collision": hw_collision,
+            "printers": printers,
+            "send_printers": send_printers,
+        },
+        headers=CORS,
+    )
 
 
 @server.custom_route("/settings", methods=["POST"])
 async def set_settings(request: Request) -> Response:
-    global hw_collision, built, version
+    global hw_collision, built, version, printers, send_printers
     if bad := forbidden(request):
         return bad
-    v = json.loads(await request.body()).get("hw_collision")
-    if v not in ("simple", "detailed"):
+    try:
+        body = json.loads(await request.body())
+        v, ps, sp = (body.get(k) for k in ("hw_collision", "printers", "send_printers"))
+        ok = (
+            (v is None or v in ("simple", "detailed"))
+            and (ps is None or all(i in CATALOG for i in ps))
+            and (sp is None or isinstance(sp, bool))
+        )
+    except ValueError, AttributeError, TypeError:
+        ok = False
+    if not ok:
         return Response(status_code=400, headers=CORS)
-    if v != hw_collision:
+    if ps is not None:
+        printers = list(dict.fromkeys(ps))
+        db.execute(
+            "INSERT OR REPLACE INTO state VALUES('printers', ?)",
+            (json.dumps(printers),),
+        )
+    if sp is not None:
+        send_printers = sp
+        db.execute(
+            "INSERT OR REPLACE INTO state VALUES('send_printers', ?)", (str(int(sp)),)
+        )
+    if v is not None and v != hw_collision:
         hw_collision, built = v, None
         db.execute("INSERT OR REPLACE INTO state VALUES('hw_collision', ?)", (v,))
         db.execute("UPDATE nodes SET mjb=NULL, topo=NULL")
-        db.commit()
         version += 1
+    db.commit()
+    return Response(headers=CORS)
+
+
+@server.custom_route("/printers", methods=["GET"])
+async def get_printers(_request: object) -> Response:
+    keys = ("id", "brand", "model", "tech", "volume")
+    return JSONResponse(
+        [p.model_dump(include=set(keys)) for p in CATALOG.values()], headers=CORS
+    )
+
+
+@server.custom_route("/rename", methods=["POST"])
+async def rename(request: Request) -> Response:
+    global version
+    if bad := forbidden(request):
+        return bad
+    try:
+        body = json.loads(await request.body())
+        i, name = body["id"], body["name"]
+        root = db.execute("SELECT parent FROM nodes WHERE id=?", (i,)).fetchone()
+        if not isinstance(name, str) or root is None or root[0] is not None:
+            raise ValueError
+    except ValueError, KeyError, TypeError:
+        return Response(status_code=400, headers=CORS)
+    db.execute("UPDATE nodes SET name=? WHERE id=?", (name.strip() or None, i))
+    db.commit()
+    version += 1
     return Response(headers=CORS)
 
 
@@ -606,6 +749,18 @@ async def set_view(request: Request) -> Response:
     if bad := forbidden(request):
         return bad
     hidden = json.loads(await request.body())
+    return Response(headers=CORS)
+
+
+@server.custom_route("/seen", methods=["POST"])
+async def set_seen(request: Request) -> Response:
+    global seen
+    if bad := forbidden(request):
+        return bad
+    body = (await request.body()).decode()
+    if len(body) > 4000:
+        return Response(status_code=400)
+    seen = body
     return Response(headers=CORS)
 
 
@@ -629,7 +784,30 @@ def view_context() -> str:
         parts.append(
             f"Selection: {', '.join(what)} \N{EM DASH} call get_selection for details."
         )
+    if seen:
+        parts.append(f"On screen: {seen}")
     return f"[View: {' '.join(parts)}]" if parts else ""
+
+
+def chosen() -> list:
+    return [CATALOG[i] for i in printers if i in CATALOG] if send_printers else []
+
+
+def system_prompt() -> str:
+    if not (ps := chosen()):
+        return ""
+    lines = "; ".join(
+        f"{p.brand} {p.model} ({p.tech}, build volume {' x '.join(f'{d:g}' for d in p.volume)} mm"
+        f"{f', nozzle {p.nozzle:g} mm' if p.nozzle else ''}, min wall {p.min_wall:g} mm)"
+        for p in ps
+    )
+    return (
+        f"\n\nThe user's 3D printers: {lines}. Every printed part (not hw_) must fit at least one of "
+        "them in some orientation; split larger parts or use hardware (e.g. aluminium extrusions) instead, "
+        "and pick the printer whose process suits the part (resin for small detailed parts). Keep walls at "
+        "or above that printer's min wall. If the user says the design is not for printing, or names "
+        "another process, ignore this."
+    )
 
 
 @server.custom_route("/chat", methods=["POST"])
@@ -664,7 +842,7 @@ async def chat_route(request: Request) -> Response:
         ctx = view_context()
         message = f"{ctx}\n\n{prompt}" if ctx else prompt
         run.task = asyncio.create_task(
-            chat(message, parsed, session, set_status, run.id)
+            chat(message, parsed, session, set_status, run.id, system_prompt())
         )
         reply, session = await run.task
         if not run.built:
@@ -787,9 +965,13 @@ async def export(request: Request) -> Response:
 
 @server.custom_route("/lineage", methods=["GET"])
 async def lineage(_request: object) -> JSONResponse:
-    rows = db.execute("SELECT id, parent, prompt, reply, images FROM nodes ORDER BY id")
+    rows = db.execute(
+        "SELECT id, parent, prompt, reply, images, name FROM nodes ORDER BY id"
+    )
     keys = ("id", "parent", "prompt", "reply")
-    nodes = [dict(zip(keys, r), images=json.loads(r[4] or "[]")) for r in rows]
+    nodes = [
+        dict(zip(keys, r), images=json.loads(r[4] or "[]"), name=r[5]) for r in rows
+    ]
     return JSONResponse(
         {
             "current": current,
@@ -933,10 +1115,10 @@ def get_selection(ctx: Context) -> str:
 
 @server.tool()
 def check_print(ctx: Context) -> str:
-    """Check that the current part can be 3D printed (FDM, bed 250 x 220 x 270 mm).
+    """Check that the current part can be 3D printed on the user's printers (if shared), else a 250 x 220 x 270 mm FDM bed.
 
     Lists every body (labelled child, or the whole part): bbox size in mm, volume,
-    solid count (should be 1), validity and whether it fits on the bed. Bodies labelled
+    solid count (should be 1), validity and whether it fits the printers (or bed). Bodies labelled
     hw_ (after an optional group/ prefix) are purchased hardware: listed as "hardware (not printed)" with no bed check. Then flags
     every pair of bodies that overlaps ("OVERLAP", interference volume in mm^3) or
     is closer than 0.2 mm ("too tight (x mm)"); printed parts that overlap fuse and
@@ -949,7 +1131,7 @@ def check_print(ctx: Context) -> str:
     names = labels(part)
     bodies = part.children if names else [part]
     names = names or ["part"]
-    bed = sorted((250, 220, 270))
+    beds = {p.model: sorted(p.volume) for p in chosen()} or {"": [220, 250, 270]}
     out, bad = [], 0
     hw = [is_hw(n) for n in names]
     for n, b in zip(names, bodies, strict=True):
@@ -958,13 +1140,25 @@ def check_print(ctx: Context) -> str:
             continue
         s = b.bounding_box().size
         dims = sorted((s.X, s.Y, s.Z))
-        fits = all(d <= m for d, m in zip(dims, bed, strict=True))
+        ok = [
+            m
+            for m, bed in beds.items()
+            if all(d <= x for d, x in zip(dims, bed, strict=True))
+        ]
+        fits = bool(ok)
+        fit = (
+            ("fits bed" if fits else "DOES NOT FIT BED")
+            if "" in beds
+            else f"fits: {', '.join(ok)}"
+            if fits
+            else "FITS NO PRINTER"
+        )
         solids, valid = len(b.solids()), b.is_valid
         bad += not (fits and valid and solids == 1)
         out.append(
             f"{n}: bbox {s.X:.1f}x{s.Y:.1f}x{s.Z:.1f} mm, volume {b.volume:.1f} mm^3, "
             f"solids {solids}{'' if solids == 1 else ' WARNING'}, "
-            f"{'valid' if valid else 'INVALID'}, {'fits bed' if fits else 'DOES NOT FIT BED'}"
+            f"{'valid' if valid else 'INVALID'}, {fit}"
         )
     for (i, a), (j, b) in itertools.combinations(enumerate(bodies), 2):
         v = (a & b).volume
@@ -1184,7 +1378,7 @@ def run_build123d(code: str, ctx: Context) -> str:
     collide with each other. Parent and child never collide. Bodies must not overlap
     (they are printed as separate parts); run check_print after changes.
     """
-    global part, mech, version, selection, built, dirty
+    global part, mech, version, selection, seen, built, dirty
     r, old, old_mech = target(ctx)
     ns = {k: v for k, v in vars(build123d).items() if not k.startswith("_")}
     ns |= WAREHOUSE | {"parts": parts}
@@ -1218,7 +1412,7 @@ def run_build123d(code: str, ctx: Context) -> str:
     else:
         part, mech, built, dirty = new, new_mech, new_built, True
     if not r or r.base == current:
-        selection, version = [], version + 1
+        selection, seen, version = [], "", version + 1
     return info(new, new_mech) + printed(out)
 
 

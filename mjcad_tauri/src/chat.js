@@ -1,11 +1,12 @@
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { save } from "@tauri-apps/plugin-dialog";
+import { Menu } from "@tauri-apps/api/menu";
 
 import { API, fetchRetry, pill } from "./api.js";
 import { attachVim } from "./vim.js";
 
-/** @typedef {{ id: number, parent: number | null, prompt: string, reply: string, images: string[] }} Node */
+/** @typedef {{ id: number, parent: number | null, prompt: string, reply: string, images: string[], name?: string | null }} Node */
 /** @typedef {{ root: number, base: number, prompt: string, status: string }} Run */
 
 /** @param {string} id */
@@ -14,7 +15,7 @@ const $ = (id) => {
   if (!e) throw new Error("missing #" + id);
   return e;
 };
-const [panel, dot, toggle, arrow, stopIcon, histBtn, timeline, menu, projects] = ["panel", "dot", "toggle", "arrow", "stop-icon", "history", "timeline", "menu", "projects"].map($);
+const [panel, dot, toggle, arrow, stopIcon, histBtn, timeline] = ["panel", "dot", "toggle", "arrow", "stop-icon", "history", "timeline"].map($);
 const input = /** @type {HTMLTextAreaElement} */ ($("input"));
 const thumbs = $("thumbs");
 const send = /** @type {HTMLButtonElement} */ ($("send"));
@@ -84,14 +85,14 @@ let status = "", note = "";
 /** @param {string} cls @param {string} [text] */
 const el = (cls, text) => Object.assign(document.createElement("div"), { className: cls, textContent: text ?? "" });
 
-const tip = el("tooltip tooltip-right tooltip-open fixed hidden w-0 pointer-events-none z-50");
+const tip = el("fixed hidden z-50 max-w-sm w-max rounded-box bg-base-100 shadow-xl p-3 text-sm text-left whitespace-pre-wrap line-clamp-6 pointer-events-none");
 document.body.append(tip);
 timeline.addEventListener("mouseover", (e) => {
   const r = /** @type {HTMLElement} */ (e.target).closest("[data-tip]");
   if (!(r instanceof HTMLElement)) return;
   const b = r.getBoundingClientRect();
-  tip.dataset.tip = r.dataset.tip;
-  Object.assign(tip.style, { left: b.right + "px", top: b.top + "px", height: b.height + "px" });
+  tip.textContent = r.dataset.tip ?? "";
+  Object.assign(tip.style, { left: b.right + 8 + "px", top: b.top + "px" });
   tip.classList.remove("hidden");
 });
 async function refresh() {
@@ -156,23 +157,57 @@ async function exportModel() {
   render();
 }
 
-function renderProjects() {
+/** @param {number} root */
+const lastOf = (root) => nodes.filter((n) => rootOf(n.id) === root).at(-1)?.id ?? root;
+
+let menuKey = "";
+async function syncMenu() {
+  if (!("__TAURI_INTERNALS__" in window)) return;
   const cur = rootOf(current);
-  projects.replaceChildren(...nodes.filter((n) => n.parent === null).map((r) => {
-    let last = r.id;
-    nodes.forEach((n) => rootOf(n.id) === r.id && (last = n.id));
-    const b = document.createElement("button");
-    b.className = "flex w-full min-w-0" + (r.id === cur ? " font-semibold" : "");
-    b.append(el("truncate", nodes.find((n) => n.parent === r.id)?.prompt ?? "Empty project"));
-    const busy = runs.some((x) => x.root === r.id);
-    if (busy) b.append(el("loading loading-spinner loading-xs ml-auto"));
-    if (r.id === cur) b.append(el(busy ? "ml-2" : "ml-auto", "✓"));
-    b.onclick = () => go("checkout", String(last), last, true);
-    const li = document.createElement("li");
-    li.append(b);
-    return li;
-  }));
+  const roots = nodes.filter((n) => n.parent === null).map((r) => {
+    const full = (r.name || nodes.find((n) => n.parent === r.id)?.prompt || "Empty project").replace(/\s+/g, " ");
+    return { id: r.id, full, text: (full.length > 40 ? full.slice(0, 40) + "…" : full) + (runs.some((x) => x.root === r.id) ? " ●" : "") };
+  });
+  const key = JSON.stringify([cur, roots]);
+  if (key === menuKey) return;
+  menuKey = key;
+  const sep = /** @type {const} */ ({ item: "Separator" });
+  const view = (/** @type {string} */ id) => () => $(id).click();
+  const m = await Menu.new({ items: [
+    { text: "mjcad", items: [{ item: { About: null } }, sep, { item: "Hide" }, { item: "HideOthers" }, { item: "ShowAll" }, sep, { item: "Quit" }] },
+    { text: "File", items: [
+      { text: "New", accelerator: "CmdOrCtrl+N", action: newProject },
+      { text: "Open Project", items: roots.map((r) => ({ text: r.text, checked: r.id === cur, action: () => go("checkout", String(lastOf(r.id)), lastOf(r.id), true) })) },
+      { text: "Rename Project…", action: () => openRename(roots.find((r) => r.id === cur)?.full ?? "") },
+      { text: "Export…", accelerator: "CmdOrCtrl+S", action: exportModel },
+      sep, { item: "CloseWindow" },
+    ] },
+    { text: "Edit", items: [{ item: "Undo" }, { item: "Redo" }, sep, { item: "Cut" }, { item: "Copy" }, { item: "Paste" }, { item: "SelectAll" }] },
+    { text: "View", items: [
+      { text: "Toggle Timeline", action: view("history") },
+      { text: "Toggle Bodies", action: view("bodies-toggle") },
+      { text: "Keyboard Shortcuts", action: view("keys-btn") },
+      { text: "Settings…", accelerator: "CmdOrCtrl+,", action: view("settings-btn") },
+    ] },
+    { text: "Window", items: [{ item: "Minimize" }, { item: "Maximize" }, sep, { item: "Fullscreen" }] },
+  ] });
+  await m.setAsAppMenu();
 }
+
+const renameDlg = /** @type {HTMLDialogElement} */ ($("rename")), renameInput = /** @type {HTMLInputElement} */ ($("rename-input"));
+/** @param {string} text */
+function openRename(text) {
+  renameInput.value = text;
+  renameDlg.showModal();
+  renameInput.select();
+}
+async function saveRename() {
+  renameDlg.close();
+  await fetch(API + "rename", { method: "POST", body: JSON.stringify({ id: rootOf(current), name: renameInput.value.trim() }) }).catch(() => {});
+  refresh();
+}
+$("rename-save").addEventListener("click", saveRename);
+renameInput.addEventListener("keydown", (e) => e.key === "Enter" && saveRename());
 
 function renderQueue() {
   const q = queues.get(rootOf(current)) ?? [];
@@ -194,7 +229,7 @@ function syncTimeline() {
 
 function render() {
   syncTimeline();
-  renderProjects();
+  syncMenu();
   renderQueue();
   lock(pending !== null);
   const kids = nodes.map(() => /** @type {number[]} */ ([]));
@@ -352,12 +387,37 @@ addEventListener("keydown", (e) => {
 });
 const keys = /** @type {HTMLDialogElement} */ ($("keys")), settings = /** @type {HTMLDialogElement} */ ($("settings"));
 const vimToggle = /** @type {HTMLInputElement} */ ($("vim-toggle"));
+const unitsSelect = /** @type {HTMLSelectElement} */ ($("units-select"));
 const hwToggle = /** @type {HTMLInputElement} */ ($("hw-toggle"));
+const sendToggle = /** @type {HTMLInputElement} */ ($("send-printers-toggle"));
+const printerSearch = /** @type {HTMLInputElement} */ ($("printer-search")), printerList = $("printer-list");
+/** @typedef {{ id: string, brand: string, model: string, tech: string, volume: number[] }} Printer */
+/** @type {Printer[] | null} */ let printers = null;
+/** @type {Set<string>} */ let picked = new Set();
+
+function renderPrinters() {
+  const q = printerSearch.value.trim().toLowerCase();
+  printerList.replaceChildren();
+  if (!printers) return void (printerList.textContent = "Backend has no printer list yet");
+  /** @type {string | null} */ let brand = null;
+  for (const p of printers.filter((p) => (p.brand + " " + p.model).toLowerCase().includes(q))) {
+    if (p.brand !== brand) printerList.append(el("font-semibold mt-2 first:mt-0", (brand = p.brand)));
+    const l = Object.assign(document.createElement("label"), { className: "flex items-center gap-2 py-1 cursor-pointer" });
+    const c = Object.assign(document.createElement("input"), { type: "checkbox", className: "checkbox checkbox-sm", checked: picked.has(p.id) });
+    c.onchange = () => {
+      c.checked ? picked.add(p.id) : picked.delete(p.id);
+      fetch(API + "settings", { method: "POST", body: JSON.stringify({ printers: [...picked] }) }).catch(() => {});
+    };
+    l.append(c, el("", `${p.model} · ${p.tech} · ${p.volume.join("×")} mm`));
+    printerList.append(l);
+  }
+}
+printerSearch.addEventListener("input", renderPrinters);
 /** @type {[string, string[][]][]} */
 const KEYS = [
-  ["Global", [["⌘N", "New project"], ["⌘S", "Export"], ["i /", "Focus prompt"], ["?", "This cheatsheet"]]],
+  ["Global", [["⌘N", "New project"], ["⌘S", "Export"], ["⌘,", "Settings"], ["i /", "Focus prompt"], ["?", "This cheatsheet"]]],
   ["Prompt", [["Enter", "Send (queues while the agent runs)"], ["Shift+Enter", "Newline"], ["Esc", "Normal mode"], ["Esc Esc", "Leave prompt"], ["h j k l", "Move"], ["w b e", "Word motions"], ["0 ^ $", "Line start / first char / end"], ["gg G", "First / last line"], ["i a I A o O", "Enter insert mode"], ["x dd D C cc dw cw", "Delete / change"], ["u", "Undo"], ["p", "Paste"], ["Enter", "Send (normal mode)"]]],
-  ["Viewer", [["h l", "Orbit left / right"], ["j k", "Orbit down / up"], ["H J K L", "Pan"], ["+ -", "Zoom"], ["f", "Fit"], ["Esc", "Clear selection"], ["b", "Focus bodies list"], ["B", "Show / hide bodies list"], ["x", "Hide selected"], ["o", "Isolate selected"], ["s", "Section view"], ["Space", "Play / pause"], ["m", "Show / hide motor speeds"], ["Click", "Drill body, face, edge, vertex"], ["Shift+Click", "Multi-select"], ["Shift+Drag", "Box select"]]],
+  ["Viewer", [["h l", "Orbit left / right"], ["j k", "Orbit down / up"], ["H J K L", "Pan"], ["+ -", "Zoom"], ["f", "Fit"], ["Esc", "Clear selection"], ["b", "Focus bodies list"], ["B", "Show / hide bodies list"], ["x", "Hide selected"], ["o", "Isolate selected"], ["s", "Section view"], ["e", "Explode view"], ["Space", "Play / pause"], ["m", "Show / hide motor speeds"], ["Click", "Drill body, face, edge, vertex"], ["Shift+Click", "Multi-select"], ["Hover", "Feature dimensions (on a selected face)"], ["Shift+Drag", "Box select"]]],
   ["Bodies list", [["j k", "Move"], ["Enter", "Select"], ["Shift+Enter", "Add to selection"], ["x", "Hide"], ["o", "Isolate"], ["za Space", "Collapse group"], ["Esc", "Back to viewer"]]],
 ];
 $("keys-list").append(...KEYS.map(([g, rows]) => {
@@ -373,11 +433,25 @@ $("keys-list").append(...KEYS.map(([g, rows]) => {
 $("keys-btn").addEventListener("click", () => keys.showModal());
 $("settings-btn").addEventListener("click", () => {
   vimToggle.checked = localStorage.getItem("mjcad.vim") !== "0";
+  unitsSelect.value = localStorage.getItem("mjcad.units") ?? "mm";
   settings.showModal();
-  fetch(API + "settings").then((r) => r.json()).then((s) => (hwToggle.checked = s.hw_collision === "detailed")).catch(() => {});
+  fetch(API + "settings").then((r) => r.json()).then((s) => {
+    hwToggle.checked = s.hw_collision === "detailed";
+    sendToggle.checked = !!s.send_printers;
+    picked = new Set(s.printers ?? []);
+    renderPrinters();
+  }).catch(() => {});
+  if (printers) return;
+  fetch(API + "printers").then((r) => (r.ok ? r.json() : Promise.reject())).then((p) => ((printers = p), renderPrinters())).catch(() => renderPrinters());
 });
+sendToggle.addEventListener("change", () =>
+  fetch(API + "settings", { method: "POST", body: JSON.stringify({ send_printers: sendToggle.checked }) }).catch(() => {}));
 hwToggle.addEventListener("change", () =>
   fetch(API + "settings", { method: "POST", body: JSON.stringify({ hw_collision: hwToggle.checked ? "detailed" : "simple" }) }).catch(() => {}));
+unitsSelect.addEventListener("change", () => {
+  localStorage.setItem("mjcad.units", unitsSelect.value);
+  dispatchEvent(new Event("mjcad:units"));
+});
 vimToggle.addEventListener("change", () => {
   localStorage.setItem("mjcad.vim", vimToggle.checked ? "1" : "0");
   vim.sync();
@@ -388,19 +462,4 @@ addEventListener("keydown", (e) => {
   e.preventDefault();
   keys.showModal();
 });
-$("folder").querySelector("button")?.addEventListener("mousedown", (e) => {
-  if (!$("folder").matches(":focus-within")) return;
-  e.preventDefault();
-  /** @type {HTMLElement} */ (document.activeElement).blur();
-});
 const newProject = () => go("new", "", -1, true);
-$("new").addEventListener("click", newProject);
-$("export").addEventListener("click", exportModel);
-menu.addEventListener("click", () => /** @type {HTMLElement} */ (document.activeElement).blur());
-addEventListener("keydown", (e) => {
-  if (!e.metaKey && !e.ctrlKey) return;
-  const act = { n: newProject, s: exportModel }[/** @type {"n" | "s"} */ (e.key)];
-  if (!act) return;
-  e.preventDefault();
-  act();
-});

@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { API, fetchRetry, pill } from "./api.js";
+import { axisGap, featureDims, flat, pickFeature, planeGap, pointLine, pointPlane, rectOf } from "./measure.js";
 
 const MESH = 7, SLIDE = 2, HINGE = 3;
 
@@ -10,7 +11,9 @@ const MESH = 7, SLIDE = 2, HINGE = 3;
  * @typedef {import("@mujoco/mujoco").MjModel} MjModel
  * @typedef {import("@mujoco/mujoco").MjData} MjData
  * @typedef {{ type: "face" | "edge" | "vertex" | "body", index: number, label?: string }} Pick
- * @typedef {{ faces: { body: number, vertices: number[], triangles: number[] }[], edges: { body: number, points: number[] }[], verts: { body: number, point: number[] }[] }} Topo
+ * @typedef {{ center: number[], axis: number[], r: number }} Circle
+ * @typedef {{ faces: { body: number, vertices: number[], triangles: number[], circle?: Circle, plane?: { point: number[], normal: number[] }, loops?: { circle?: Circle, pts?: number[] }[] }[], edges: { body: number, points: number[], circle?: Circle, length?: number }[], verts: { body: number, point: number[] }[] }} Topo
+ * @typedef {{ pt: THREE.Vector3, box: THREE.Box3, circ?: { c: THREE.Vector3, a: THREE.Vector3, r: number }, pln?: { p: THREE.Vector3, n: THREE.Vector3 }, lin?: { p: THREE.Vector3, d: THREE.Vector3 }, vtx?: THREE.Vector3, len?: number }} Item
  * @typedef {{ dof: number, adr: number, hinge: boolean, a: THREE.Vector3, ax: THREE.Vector3, e1: THREE.Vector3, e2: THREE.Vector3, drive: [number, number][], from: number, prev: number, q0: number, acc: number, target: number }} Pin
  */
 
@@ -71,6 +74,8 @@ const ghost = (body) => hidden.has(labelOf.get(body) ?? "");
 /** @template {{ body: number }} T @param {THREE.Object3D[]} objs @param {T[]} t */
 const live = (objs, t) => objs.filter((_, i) => !ghost(t[i].body));
 function refreshSelection() {
+  hover = null;
+  lastHover = "";
   fetch(API + "selection", { method: "POST", body: JSON.stringify(selection) }).catch(() => {});
   const view = JSON.stringify([...hidden]);
   if (view !== lastView) fetch(API + "view", { method: "POST", body: (lastView = view) }).catch(() => {});
@@ -113,7 +118,7 @@ function refreshSelection() {
   }
   renderBodies(true);
   syncCaps();
-  dirty = true;
+  applyExplode();
 }
 /** @param {number[]} p @param {number[]} out */
 function seg(p, out) {
@@ -408,6 +413,317 @@ function buildMotors(m) {
   }));
 }
 
+const expBtn = /** @type {HTMLButtonElement} */ (document.getElementById("explode-toggle"));
+const expCard = /** @type {HTMLElement} */ (document.getElementById("explode-card"));
+const expRange = /** @type {HTMLInputElement} */ (document.getElementById("explode-range"));
+/** @type {THREE.Vector3[]} */ let centres = [];
+/** @type {THREE.Vector3[]} */ let offs = [];
+function applyExplode() {
+  const k = (Number(expRange.value) / 100) * 1.5;
+  offs = [];
+  if (k) {
+    const ids = [...labelOf].filter(([b]) => centres[b]).map(([b]) => b);
+    const mid = new THREE.Box3().setFromPoints(ids.map((b) => centres[b])).getCenter(new THREE.Vector3());
+    ids.forEach((b) => (offs[b] = centres[b].clone().sub(mid).multiplyScalar(k)));
+  }
+  update();
+  drawDims();
+  dirty = true;
+}
+/** @param {boolean} on */
+function setExplode(on) {
+  expCard.classList.toggle("hidden", !on);
+  expBtn.classList.toggle("btn-active", on);
+  if (!on) expRange.value = "0";
+  applyExplode();
+}
+expBtn.onclick = () => (setExplode(expCard.classList.contains("hidden")), expBtn.blur());
+expRange.oninput = applyExplode;
+addEventListener("mjcad:project", () => setExplode(false));
+
+const NS = "http://www.w3.org/2000/svg", BLUE = "#0a6cff", V2 = THREE.Vector2;
+const svg = document.createElementNS(NS, "svg");
+svg.style.cssText = "position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none";
+canvas.after(svg);
+const font = "500 12px system-ui, sans-serif", ruler = /** @type {CanvasRenderingContext2D} */ (document.createElement("canvas").getContext("2d"));
+ruler.font = font;
+/** @typedef {{ k: "dim", a: THREE.Vector3, b: THREE.Vector3, text: string, n?: THREE.Vector3, what?: string } | { k: "dash", a: THREE.Vector3, b: THREE.Vector3 } | { k: "tag", p: THREE.Vector3, text: string, what?: string } | { k: "dia", c: THREE.Vector3, a: THREE.Vector3, r: number, text: string, what?: string } | { k: "loop", pts: THREE.Vector3[] }} Dim */
+/** @type {Dim[]} */ let ds = [];
+/** @typedef {import("./measure.js").P2} P2 */
+/** @typedef {{ p: THREE.Vector3, n: THREE.Vector3, R: [P2, P2], hs: import("./measure.js").Hole[], rs: import("./measure.js").Rect[], uv: (q: THREE.Vector3) => P2, at: (a: number, b: number) => THREE.Vector3 }} Frame */
+/** @type {Dim[]} */ let base = [];
+/** @type {Frame | null} */ let fr = null;
+/** @type {Frame | null} */ let hfr = null;
+/** @type {Map<number, Frame | null>} */ const frames = new Map();
+/** @type {string | null} */ let hover = null;
+let ctr = new THREE.Vector3();
+const UNITS = /** @type {Record<string, [number, number]>} */ ({ mm: [1000, 1], cm: [100, 2], m: [1, 3] });
+/** @param {number} v */
+function fmt(v) {
+  const u = localStorage.getItem("mjcad.units") ?? "mm", [s, d] = UNITS[u] ?? UNITS.mm;
+  return +(v * s).toFixed(d) + " " + u;
+}
+const vec = (/** @type {number[]} */ a, i = 0) => new THREE.Vector3().fromArray(a, i);
+const perp = (/** @type {THREE.Vector3} */ a) => a.clone().cross(Math.abs(a.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0)).normalize();
+/** Dimension from a to b; n (unit) moves the line 20px off the part along n's projection and adds extension lines.
+ * @param {THREE.Vector3} a @param {THREE.Vector3} b @param {string} text @param {THREE.Vector3 | undefined} n @param {string} what */
+const dim = (a, b, text, n, what) => ds.push({ k: "dim", a, b, text, n, what });
+/** @param {THREE.Vector3} a @param {THREE.Vector3} b */
+const dash = (a, b) => ds.push({ k: "dash", a, b });
+/** @param {THREE.Vector3} p @param {string} text @param {string} what */
+const tag = (p, text, what) => ds.push({ k: "tag", p, text, what });
+/** @param {THREE.Vector3} c @param {THREE.Vector3} a @param {number} r @param {string} what */
+const dia = (c, a, r, what) => ds.push({ k: "dia", c, a, r, text: "Ø " + fmt(2 * r), what });
+/** @param {Pick} s @returns {Item | null} */
+function item(s) {
+  const id = s.type === "body" ? [...labelOf].find(([, l]) => l === s.label)?.[0] ?? -1 : ownerBody(s), g = bodies[id];
+  if (!g) return null;
+  const M = g.matrixWorld, box = new THREE.Box3();
+  const pts = (/** @type {number[]} */ a) => Array.from({ length: a.length / 3 }, (_, i) => vec(a, i * 3).applyMatrix4(M));
+  const circle = (/** @type {Circle | undefined} */ c) => c && { c: vec(c.center).applyMatrix4(M), a: vec(c.axis).transformDirection(M), r: c.r };
+  if (s.type === "body") {
+    const o = objects[id];
+    if (!o) return null;
+    box.expandByObject(o, true);
+    return { box, pt: box.getCenter(new THREE.Vector3()) };
+  }
+  if (s.type === "vertex") {
+    const p = pts(topo.verts[s.index].point)[0];
+    return { box: box.setFromPoints([p]), pt: p, vtx: p };
+  }
+  if (s.type === "edge") {
+    const e = topo.edges[s.index], p = pts(e.points), c = circle(e.circle), end = p[p.length - 1], d = end.clone().sub(p[0]).normalize();
+    const lin = !c && d.lengthSq() > 0 && p.every((q) => pointLine(q, p[0], d)[0].distanceTo(q) < 1e-4) ? { p: p[0], d } : undefined;
+    return { box: box.setFromPoints(p), circ: c, lin, len: e.length ?? p[0].distanceTo(end), pt: c?.c ?? p[0].clone().add(end).multiplyScalar(0.5) };
+  }
+  const f = topo.faces[s.index], c = circle(f.circle);
+  box.setFromPoints(pts(f.vertices));
+  const pln = f.plane && { p: vec(f.plane.point).applyMatrix4(M), n: vec(f.plane.normal).transformDirection(M) };
+  return { box, circ: c, pln, pt: c?.c ?? pln?.p ?? box.getCenter(new THREE.Vector3()) };
+}
+/** @param {THREE.Box3} bx @param {string} name */
+function boxDims(bx, name) {
+  const { min, max } = bx, sz = bx.getSize(new THREE.Vector3()), V = (/** @type {number} */ x, /** @type {number} */ y, /** @type {number} */ z) => new THREE.Vector3(x, y, z);
+  /** @type {[THREE.Vector3, THREE.Vector3, THREE.Vector3, number][]} */
+  const axes = [
+    [V(min.x, min.y, min.z), V(max.x, min.y, min.z), V(0, -1, 0), sz.x],
+    [V(max.x, min.y, min.z), V(max.x, max.y, min.z), V(1, 0, 0), sz.y],
+    [V(min.x, min.y, min.z), V(min.x, min.y, max.z), V(-1, -1, 0), sz.z],
+  ];
+  axes.forEach(([a, b, n, l], i) => { if (l > 1e-5) dim(a, b, fmt(l), n.normalize(), `${name} size along ${"XYZ"[i]}`); });
+}
+/** The (u, v) frame of a planar face: its range, round holes and non-round cutouts.
+ * @param {Pick} s @param {{ p: THREE.Vector3, n: THREE.Vector3 }} pl @param {THREE.Box3} box @returns {Frame} */
+function frame(s, { p, n }, box) {
+  const f = topo.faces[s.index], M = bodies[f.body].matrixWorld, tol = 1e-4;
+  const es = topo.edges.flatMap((e, i) => e.body === f.body ? [item({ type: "edge", index: i })] : []);
+  const on = (/** @type {THREE.Vector3} */ q) => Math.abs(q.clone().sub(p).dot(n)) < tol;
+  const big = box.clone().expandByScalar(tol);
+  const u = es.filter((e) => e?.lin && flat(e.lin.d, n) && on(e.lin.p) && big.intersectsBox(e.box)).sort((a, b) => (b?.len ?? 0) - (a?.len ?? 0))[0]?.lin?.d ?? perp(n);
+  u.addScaledVector(n, -u.dot(n)).normalize();
+  const v = n.clone().cross(u), pv = Array.from({ length: f.vertices.length / 3 }, (_, i) => vec(f.vertices, i * 3).applyMatrix4(M));
+  const rng = (/** @type {THREE.Vector3} */ w) => { const x = pv.map((q) => q.dot(w)); return /** @type {[number, number]} */ ([Math.min(...x), Math.max(...x)]); };
+  const uv = (/** @type {THREE.Vector3} */ q) => /** @type {P2} */ ([q.dot(u), q.dot(v)]);
+  const at = (/** @type {number} */ a, /** @type {number} */ b) => n.clone().multiplyScalar(n.dot(p)).addScaledVector(u, a).addScaledVector(v, b);
+  const cs = f.loops ? f.loops.flatMap((l) => l.circle ? [{ c: vec(l.circle.center).applyMatrix4(M), a: vec(l.circle.axis).transformDirection(M), r: l.circle.r }] : [])
+    : es.flatMap((e) => e?.circ && on(e.circ.c) ? [e.circ] : []);
+  const hs = cs.filter((c) => Math.abs(c.a.dot(n)) > 0.999).map((c) => ({ c: uv(c.c), r: c.r }));
+  const rs = (f.loops ?? []).flatMap((l) => l.pts ? [rectOf(Array.from({ length: l.pts.length / 3 }, (_, i) => uv(vec(/** @type {number[]} */ (l.pts), i * 3).applyMatrix4(M))).flat())] : []);
+  return { p, n, R: [rng(u), rng(v)], hs, rs, uv, at };
+}
+/** @param {THREE.Vector3} d */
+const axisOf = (d) => { const i = [d.x, d.y, d.z].reduce((m, x, j, a) => (Math.abs(x) > Math.abs(a[m]) ? j : m), 0); return (d.getComponent(i) < 0 ? "-" : "") + "XYZ"[i]; };
+/** What the overlay shows, as plain text for the chat agent. The hovered feature stays after the pointer leaves. */
+let lastHover = "", seenSent = "", seenTimer = 0;
+function report() {
+  clearTimeout(seenTimer);
+  seenTimer = window.setTimeout(() => {
+    const line = (/** @type {Dim} */ d) => "what" in d && d.what ? [`- ${d.what}: ${d.text}`] : [];
+    const dl = base.flatMap(line).slice(0, 20);
+    const t = [dl.length ? "Dimensions shown:\n" + dl.join("\n") : "", lastHover].filter(Boolean).join("\n").slice(0, 3900);
+    if (t !== seenSent) fetch(API + "seen", { method: "POST", body: (seenSent = t) }).catch(() => {});
+  }, 300);
+}
+addEventListener("mjcad:project", () => ((lastHover = ""), report()));
+/** Show only the hovered feature's dimensions and its outline on top of the base dimensions. */
+function hoverDims() {
+  if (!hfr || !hover) return;
+  const { n, hs, rs, at } = hfr, k = hover.slice(hover.indexOf(":") + 1), f = (k[0] === "h" ? hs : rs)[+k.slice(1)];
+  if (!f) return;
+  const first = ds.length, mm = (/** @type {number} */ x) => +(x * 1000).toFixed(2);
+  const pts = "c" in f ? Array.from({ length: 48 }, (_, j) => at(f.c[0] + f.r * Math.cos(j * Math.PI / 24), f.c[1] + f.r * Math.sin(j * Math.PI / 24)))
+    : [at(...f.lo), at(f.hi[0], f.lo[1]), at(...f.hi), at(f.lo[0], f.hi[1])];
+  ds.push({ k: "loop", pts });
+  for (const d of featureDims(f, rs, hfr.R)) {
+    if (d.hole) dia(at(...d.hole.c), n, d.hole.r, d.what ?? "hole");
+    else if (d.p && d.q) dim(at(...d.p), at(...d.q), fmt(d.val), undefined, d.what ?? "distance");
+  }
+  const c = "c" in f ? f.c : [(f.lo[0] + f.hi[0]) / 2, (f.lo[1] + f.hi[1]) / 2], w = at(c[0], c[1]), u = at(1, 0).sub(at(0, 0)), v = at(0, 1).sub(at(0, 0));
+  const fi = parseInt(hover), name = labelOf.get(topo.faces[fi]?.body) ?? "?";
+  const size = "c" in f ? `hole Ø ${mm(2 * f.r)} mm` : `slot ${mm(f.hi[0] - f.lo[0])} × ${mm(f.hi[1] - f.lo[1])} mm`;
+  const dl = ds.slice(first).flatMap((d) => ("what" in d && d.what ? [`- ${d.what}: ${d.text}`] : []));
+  lastHover = [`Hovering: ${size} on ${name} face ${fi}, centre at (${mm(w.x)}, ${mm(w.y)}, ${mm(w.z)}) mm (face u = world ${axisOf(u)}, v = world ${axisOf(v)})`, ...dl].slice(0, 10).join("\n");
+}
+/** @param {string | null} h @param {Frame | null} [f] */
+function setHover(h, f = null) {
+  if (h === hover) return;
+  hover = h;
+  hfr = f;
+  ds = [...base];
+  hoverDims();
+  paint();
+  report();
+}
+/** @param {Pick} s @param {Item} t */
+function single(s, t) {
+  const c = t.circ;
+  const name = s.type === "body" ? s.label ?? "" : `${labelOf.get(ownerBody(s))} ${s.type} ${s.index}`;
+  if (s.type === "body" || (!c && t.pln)) boxDims(t.box, name);
+  if (s.type === "face" && !c && t.pln) fr = frame(s, t.pln, t.box);
+  else if (c) {
+    dia(c.c, c.a, c.r, `${name} circle Ø`);
+  } else if (t.len !== undefined) tag(t.pt, fmt(t.len), `${name} length`);
+}
+/** Distance from a point or circle centre to a line or plane, or between parallel lines, or line to parallel plane.
+ * @param {Item} A @param {Item} B */
+function edgeGap(A, B) {
+  const q = B.circ?.c ?? B.vtx;
+  if (q && A.lin) return pointLine(q, A.lin.p, A.lin.d);
+  if (q && A.pln) return pointPlane(q, A.pln.p, A.pln.n);
+  if (A.lin && B.lin) return axisGap(A.lin.p, A.lin.d, B.lin.p, B.lin.d);
+  if (A.lin && B.pln && flat(A.lin.d, B.pln.n)) return pointPlane(A.lin.p, B.pln.p, B.pln.n);
+}
+/** @param {Item} A @param {Item} B */
+function measure(A, B) {
+  /** @type {[THREE.Vector3, THREE.Vector3]} */
+  const [p, q] = (A.circ && B.circ && axisGap(A.circ.c, A.circ.a, B.circ.c, B.circ.a))
+    || (A.pln && B.pln && planeGap(A.pln.p, A.pln.n, B.pln.p, B.pln.n)) || edgeGap(A, B) || edgeGap(B, A) || [A.pt, B.pt];
+  const d = q.clone().sub(p), L = d.length(), c = d.toArray();
+  const nm = (/** @type {Pick} */ s, /** @type {Item} */ t) => (s.type === "body" ? `body ${s.label}` : `${s.type} ${s.index}${t.circ ? " (circle)" : ""} of ${labelOf.get(ownerBody(s))}`);
+  dim(p, q, fmt(L), undefined, `distance between ${nm(selection[0], A)} and ${nm(selection[1], B)}`);
+  if (c.filter((x) => Math.abs(x) > L * 0.01).length < 2) return;
+  let a = p;
+  c.forEach((x, i) => {
+    const b = a.clone().setComponent(i, q.getComponent(i));
+    if (Math.abs(x) > L * 0.01) (dash(a, b), tag(a.clone().add(b).multiplyScalar(0.5), `Δ${"XYZ"[i]} ${fmt(Math.abs(x))}`, `Δ${"XYZ"[i]} part of that distance`));
+    a = b;
+  });
+}
+function drawDims() {
+  ds = [];
+  fr = null;
+  frames.clear();
+  if (selection.length && selection.length <= 2) {
+    overlay.updateMatrixWorld(true);
+    const [A, B] = selection.map((s) => item(s));
+    if (A) A.box.getCenter(ctr);
+    if (selection.length === 1 && A) single(selection[0], A);
+    else if (A && B) measure(A, B);
+  }
+  base = [...ds];
+  hfr = fr;
+  if (!fr) hover = null;
+  hoverDims();
+  paint();
+  report();
+}
+/** Project the dimensions to screen space and redraw the SVG overlay. */
+function paint() {
+  svg.replaceChildren();
+  if (!ds.length) return;
+  camera.updateMatrixWorld();
+  const W = canvas.clientWidth, H = 18, A = 8;
+  const P = (/** @type {THREE.Vector3} */ p) => {
+    const q = p.clone().applyMatrix4(camera.matrixWorldInverse);
+    if (q.z > -camera.near) return null;
+    q.applyMatrix4(camera.projectionMatrix);
+    return new V2(((q.x + 1) * W) / 2, ((1 - q.y) * canvas.clientHeight) / 2);
+  };
+  const mk = (/** @type {string} */ t, /** @type {Record<string, string | number>} */ at, /** @type {Element} */ to = svg) => {
+    const e = document.createElementNS(NS, t);
+    for (const k in at) e.setAttribute(k, String(at[k]));
+    return to.appendChild(e);
+  };
+  const L = (/** @type {THREE.Vector2} */ p, /** @type {THREE.Vector2} */ q) => `M${p.x} ${p.y}L${q.x} ${q.y}`;
+  const add = (/** @type {THREE.Vector2} */ p, /** @type {THREE.Vector2} */ u, k = 1) => p.clone().addScaledVector(u, k);
+  const arrow = (/** @type {THREE.Vector2} */ t, /** @type {THREE.Vector2} */ u) => {
+    const b = add(t, u, -A), w = new V2(-u.y, u.x).multiplyScalar(3);
+    return `M${t.x} ${t.y}L${b.x + w.x} ${b.y + w.y}L${b.x - w.x} ${b.y - w.y}Z`;
+  };
+  const c = P(ctr);
+  const lab = document.createDocumentFragment(), seen = /** @type {{ c: THREE.Vector2, w: number }[]} */ ([]);
+  let m = "", x = "", z = "", lp = "";
+  /** Put the label at the first free candidate; give up gracefully to the first one.
+   * @param {string} text @param {{ c: THREE.Vector2, lead?: string }[]} cs @param {number} w */
+  const place = (text, cs, w) => {
+    const k = cs.find((o) => !seen.some((r) => Math.abs(r.c.x - o.c.x) < (r.w + w) / 2 && Math.abs(r.c.y - o.c.y) < H)) ?? cs[0];
+    seen.push({ c: k.c, w });
+    m += k.lead ?? "";
+    mk("rect", { x: k.c.x - w / 2, y: k.c.y - H / 2, width: w, height: H, rx: 4, fill: "#fff", stroke: BLUE }, /** @type {any} */ (lab));
+    const t = mk("text", { x: k.c.x, y: k.c.y, "text-anchor": "middle", "dominant-baseline": "central", fill: "#111", "font-size": 12, "font-weight": 500, "font-family": "system-ui, sans-serif" }, /** @type {any} */ (lab));
+    t.textContent = text;
+  };
+  const width = (/** @type {Exclude<Dim, { k: "dash" } | { k: "loop" }>} */ d) => ruler.measureText(d.text).width + 10;
+  /** Candidates: slide along u, then step sideways.
+   * @param {THREE.Vector2} p @param {THREE.Vector2} u @param {number} w */
+  const around = (p, u, w) => {
+    const v = new V2(-u.y, u.x), s = Math.abs(u.x) * w + Math.abs(u.y) * H + 4, t = Math.abs(v.x) * w + Math.abs(v.y) * H + 2;
+    return [0, 1, -1].flatMap((j) => [0, 1, -1, 2, -2].map((i) => ({ c: add(add(p, u, i * s), v, j * t) })));
+  };
+  for (const d of [...ds].sort((p, q) => +(q.k === "dia") - +(p.k === "dia"))) {
+    if (d.k === "loop") {
+      const q = d.pts.map(P);
+      if (q.every((x) => x)) lp += "M" + q.map((x) => `${x?.x} ${x?.y}`).join("L") + "Z";
+    } else if (d.k === "tag") {
+      const p = P(d.p);
+      if (p) place(d.text, around(p, new V2(1, 0), width(d)), width(d));
+    } else if (d.k === "dash") {
+      const p = P(d.a), q = P(d.b);
+      if (p && q) z += L(p, q);
+    } else if (d.k === "dia") {
+      const p = P(d.c), e1 = perp(d.a), e2 = d.a.clone().cross(e1), w = width(d);
+      const ring = Array.from({ length: 24 }, (_, i) => P(d.c.clone().addScaledVector(e1, d.r * Math.cos(i * Math.PI / 12)).addScaledVector(e2, d.r * Math.sin(i * Math.PI / 12)))).filter((q) => q !== null);
+      if (!p || !ring.length) continue;
+      place(d.text, [[1, -1], [-1, -1], [1, 1], [-1, 1]].map(([sx, sy]) => {
+        const D = new V2(sx, sy).normalize(), s = ring.reduce((a, b) => (b.clone().sub(p).dot(D) > a.clone().sub(p).dot(D) ? b : a)), knee = add(s, D, 30), end = add(knee, new V2(sx, 0), 10);
+        return { c: add(end, new V2(sx, 0), w / 2 + 1), lead: L(s, knee) + `L${end.x} ${end.y}` + arrow(s, D.clone().negate()) };
+      }), w);
+    } else {
+      const pa = P(d.a), pb = P(d.b);
+      if (!pa || !pb) continue;
+      const mid = pa.clone().add(pb).multiplyScalar(0.5), out = c ? mid.clone().sub(c) : new V2(0, -1);
+      let qa = pa, qb = pb, o = new V2(), side = 1;
+      if (d.n) {
+        const pn = P(d.a.clone().addScaledVector(d.n, d.a.distanceTo(d.b)));
+        o = pn ? pn.sub(pa) : o;
+        if (o.length() < 3) o.set(pb.y - pa.y, pa.x - pb.x);
+        if (o.dot(out) < 0) o.negate();
+        o.normalize();
+        qa = add(pa, o, 20);
+        qb = add(pb, o, 20);
+        x += L(add(pa, o, 3), add(qa, o, 4)) + L(add(pb, o, 3), add(qb, o, 4));
+      }
+      const len = qa.distanceTo(qb), w = width(d);
+      if (len < 4) continue;
+      const u = qb.clone().sub(qa).divideScalar(len), v = new V2(-u.y, u.x), mm = qa.clone().add(qb).multiplyScalar(0.5);
+      if (len >= w + 2 * A + 4) {
+        m += L(qa, qb) + arrow(qa, u.clone().negate()) + arrow(qb, u);
+        place(d.text, around(mm, u, w), w);
+      } else {
+        side = v.dot(out) < 0 ? -1 : 1;
+        m += L(add(qa, u, -18), add(qb, u, 18)) + arrow(qa, u) + arrow(qb, u.clone().negate());
+        place(d.text, around(add(mm, v, side * (Math.abs(v.x) * w / 2 + Math.abs(v.y) * H / 2 + 5)), u, w), w);
+      }
+    }
+  }
+  mk("path", { d: lp, stroke: BLUE, "stroke-width": 1, "stroke-opacity": 0.8, fill: "none" });
+  mk("path", { d: x, stroke: BLUE, "stroke-width": 1, fill: "none" });
+  mk("path", { d: z, stroke: BLUE, "stroke-width": 1.5, "stroke-dasharray": "5 4", fill: "none" });
+  mk("path", { d: m, stroke: BLUE, "stroke-width": 1.5, "stroke-linejoin": "round", fill: BLUE });
+  svg.append(lab);
+}
+addEventListener("mjcad:units", drawDims);
+
 function update() {
   if (!data) return;
   const bp = data.xpos, br = data.xmat;
@@ -419,6 +735,8 @@ function update() {
       br[r + 6], br[r + 7], br[r + 8], bp[p + 2],
       0, 0, 0, 1,
     );
+    const o = offs[i];
+    if (o) g.matrix.setPosition(bp[p] + o.x, bp[p + 1] + o.y, bp[p + 2] + o.z);
     g.matrixWorldNeedsUpdate = true;
   });
 }
@@ -556,13 +874,17 @@ async function loadInner(first) {
   }) : []);
   objects.forEach((o, b) => o && (o.material = bodyMat.get(b) ?? material));
   selection = [];
+  offs = [];
+  centres = [];
   refreshSelection();
   update();
   const box = new THREE.Box3();
   overlay.updateMatrixWorld(true);
   for (const obj of objects) if (obj) box.expandByObject(obj);
   modelBox = box;
-  secBtn.disabled = box.isEmpty();
+  objects.forEach((o, b) => o && (centres[b] = new THREE.Box3().expandByObject(o).getCenter(new THREE.Vector3())));
+  applyExplode();
+  secBtn.disabled = expBtn.disabled = box.isEmpty();
   if (box.isEmpty()) section = null;
   applySection();
   if (box.isEmpty()) {
@@ -634,6 +956,7 @@ function resize() {
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  paint();
   dirty = true;
 }
 new ResizeObserver(resize).observe(canvas);
@@ -690,6 +1013,7 @@ const keys = {
   x: () => selLabels().length && toggleHide(selLabels()),
   o: () => selLabels().length && isolate(selLabels()),
   s: () => secBtn.click(),
+  e: () => expBtn.click(),
   B: () => bodiesBtn.click(),
   " ": () => model?.nu && setPlay(!playing),
 };
@@ -714,10 +1038,10 @@ function step() {
   return true;
 }
 
-controls.addEventListener("change", () => (dirty = true));
+controls.addEventListener("change", () => (dirty = true, paint()));
 renderer.setAnimationLoop(() => {
   const moved = step();
-  if (moved) update();
+  if (moved) (update(), drawDims());
   controls.update();
   if (!moved && !dirty) return;
   dirty = false;
@@ -842,7 +1166,7 @@ function candidate(lv, body, fi, e) {
 canvas.addEventListener("pointerdown", (e) => {
   down = [e.clientX, e.clientY];
   boxing = e.shiftKey;
-  pin = boxing ? null : startPin(e);
+  pin = boxing || expRange.value !== "0" ? null : startPin(e);
   controls.enabled = !boxing && !pin;
   if (pin) canvas.setPointerCapture(e.pointerId);
 });
@@ -861,6 +1185,35 @@ canvas.addEventListener("pointermove", (e) => {
   Object.assign(rect.style, { left: x0 + "px", top: y0 + "px", width: x1 - x0 + "px", height: y1 - y0 + "px" });
   document.body.append(rect);
 });
+let hoverEv = /** @type {PointerEvent | null} */ (null), hoverRaf = 0;
+canvas.addEventListener("pointermove", (e) => {
+  hoverEv = e;
+  hoverRaf ||= requestAnimationFrame(() => {
+    hoverRaf = 0;
+    const ev = hoverEv;
+    if (!ev || ev.buttons || selection.length !== 1) return setHover(null);
+    const s = selection[0];
+    setRay(ev);
+    let F = fr, fi = s.type === "face" ? s.index : -1;
+    if (s.type === "body") {
+      const id = [...labelOf].find(([, l]) => l === s.label)?.[0];
+      const hit = pick(raycaster.intersectObjects(faceMeshes.filter((_, i) => topo.faces[i].body === id)));
+      fi = hit ? faceMeshes.indexOf(/** @type {THREE.Mesh} */ (hit.object)) : -1;
+      if (fi >= 0 && topo.faces[fi].body === id && !frames.has(fi)) {
+        const t = item({ type: "face", index: fi });
+        frames.set(fi, t?.pln && !t.circ ? frame({ type: "face", index: fi }, t.pln, t.box) : null);
+      }
+      F = topo.faces[fi]?.body === id ? frames.get(fi) ?? null : null;
+    }
+    if (!F) return setHover(null);
+    const pt = raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(F.n, F.p), new THREE.Vector3());
+    if (!pt) return setHover(null);
+    const px = (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * pt.distanceTo(camera.position)) / canvas.clientHeight;
+    const f = pickFeature(F.uv(pt), F.hs, F.rs, Math.max(0.002, 8 * px));
+    setHover(f ? fi + ":" + ("c" in f ? "h" + F.hs.indexOf(f) : "r" + F.rs.indexOf(f)) : null, F);
+  });
+});
+canvas.addEventListener("pointerleave", () => setHover(null));
 canvas.addEventListener("pointerup", (e) => {
   const boxed = boxing;
   boxing = false;

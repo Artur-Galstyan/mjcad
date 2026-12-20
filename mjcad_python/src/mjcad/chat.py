@@ -104,7 +104,7 @@ PROMPT = (
     "Group related bodies with a `group/` prefix in the label, e.g. `frame/hw_post_1`, `x_axis/carriage`; "
     "hw_ goes on the last segment. "
     "Keep existing joints and constraints when you change a mechanism. "
-    "A [View: ...] note at the start of a message describes what the user currently sees. When the user says "
+    "A [View: ...] note at the start of a message describes what the user currently sees, including the dimensions on screen and the feature they last hovered. When the user says "
     '"it", "this" or "the part" while bodies are hidden, they mean the visible or selected bodies: '
     "change only those and keep the others untouched. "
     "Use bd_warehouse for standard hardware (screws, nuts, washers, heat-set inserts, bearings, O-rings, "
@@ -125,6 +125,7 @@ async def chat(
     session: str | None,
     on_status: Callable[[str], None],
     run_id: str,
+    system: str,
 ) -> tuple[str, str]:
     options = ClaudeAgentOptions(
         mcp_servers={
@@ -134,7 +135,7 @@ async def chat(
         tools=[],
         allowed_tools=TOOLS,
         permission_mode="dontAsk",
-        system_prompt=PROMPT,
+        system_prompt=PROMPT + system,
         cwd=DIR,
         max_buffer_size=32 * 1024 * 1024,
         resume=session,

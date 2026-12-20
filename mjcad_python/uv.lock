@@ -762,6 +762,7 @@ dependencies = [
     { name = "coacd" },
     { name = "mcp" },
     { name = "py-gearworks" },
+    { name = "pydantic" },
     { name = "typed-mujoco" },
     { name = "uvicorn" },
 ]
@@ -779,6 +780,7 @@ requires-dist = [
     { name = "coacd", specifier = ">=1.0.14" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "py-gearworks", specifier = ">=0.0.25" },
+    { name = "pydantic", specifier = ">=2.14.4" },
     { name = "typed-mujoco", specifier = ">=4.1.0.0" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]

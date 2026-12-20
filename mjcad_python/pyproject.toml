@@ -14,6 +14,7 @@ dependencies = [
     "coacd>=1.0.14",
     "mcp>=2.3.0",
     "py-gearworks>=0.0.25",
+    "pydantic>=2.14.4",
     "typed-mujoco>=4.1.0.0",
     "uvicorn>=0.56.0",
 ]

@@ -31,6 +31,9 @@
         </button>
         <input id="section-range" type="range" min="0" max="1000" class="range range-xs w-40" aria-label="Section offset" />
       </div>
+      <div id="explode-card" class="hidden self-start flex items-center gap-2 rounded-2xl bg-base-100/70 backdrop-blur-md shadow-xl p-2">
+        <input id="explode-range" type="range" min="0" max="100" value="0" class="range range-xs w-40" aria-label="Explode amount" />
+      </div>
       <div class="flex flex-col gap-1 rounded-[28px] bg-base-100/70 backdrop-blur-md shadow-xl p-2">
         <div class="hidden has-[>:not(.hidden)]:flex flex-col gap-1 border-b border-base-300 px-3 pb-2 mb-1">
           <div id="queue" class="hidden flex flex-col gap-1 text-sm"></div>
@@ -38,21 +41,6 @@
         </div>
         <textarea id="input" rows="1" class="textarea textarea-ghost bg-transparent w-full focus:outline-none resize-none border-0 min-h-0 max-h-48 leading-6 py-2" placeholder="Describe a change…" autocomplete="off"></textarea>
         <div class="flex items-center gap-2 [&_.tooltip:hover]:z-20">
-        <div id="folder" class="dropdown dropdown-top">
-          <div class="tooltip in-[.dropdown:focus-within]:before:hidden in-[.dropdown:focus-within]:after:hidden" data-tip="Projects">
-            <button tabindex="0" class="btn btn-ghost btn-circle" aria-label="Projects">
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
-            </button>
-          </div>
-          <div id="menu" tabindex="0" class="dropdown-content z-10 mb-4 w-64 rounded-2xl bg-base-100 shadow-xl p-2">
-            <ul class="menu w-full p-0">
-              <li><button id="new" class="flex">New<kbd class="kbd kbd-sm ml-auto">⌘N</kbd></button></li>
-              <li><button id="export" class="flex">Export…<kbd class="kbd kbd-sm ml-auto">⌘S</kbd></button></li>
-            </ul>
-            <div class="divider my-1"></div>
-            <ul id="projects" class="menu flex-nowrap w-full p-0 max-h-60 overflow-y-auto"></ul>
-          </div>
-        </div>
         <div class="tooltip" data-tip="Timeline">
           <button id="history" class="btn btn-ghost btn-circle" aria-label="Timeline" disabled>
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><line x1="6" x2="6" y1="3" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></svg>
@@ -66,6 +54,11 @@
         <div class="tooltip" data-tip="Section view">
           <button id="section-toggle" class="btn btn-ghost btn-circle" aria-label="Section view" disabled>
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><circle cx="6" cy="6" r="3" /><path d="M8.12 8.12 12 12" /><path d="M20 4 8.12 15.88" /><circle cx="6" cy="18" r="3" /><path d="M14.8 14.8 20 20" /></svg>
+          </button>
+        </div>
+        <div class="tooltip" data-tip="Explode view">
+          <button id="explode-toggle" class="btn btn-ghost btn-circle" aria-label="Explode view" disabled>
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-5"><path d="m15 15 6 6" /><path d="m15 9 6-6" /><path d="M21 16v5h-5" /><path d="M21 8V3h-5" /><path d="M3 16v5h5" /><path d="m3 21 6-6" /><path d="M3 8V3h5" /><path d="M9 9 3 3" /></svg>
           </button>
         </div>
         <div id="play-tip" class="tooltip hidden" data-tip="Run motors">
@@ -108,6 +101,17 @@
       </div>
       <form method="dialog" class="modal-backdrop"><button>close</button></form>
     </dialog>
+    <dialog id="rename" class="modal">
+      <div class="modal-box max-w-sm">
+        <h2 class="font-semibold text-lg mb-3">Rename project</h2>
+        <input id="rename-input" class="input w-full" />
+        <div class="modal-action">
+          <form method="dialog"><button class="btn btn-ghost">Cancel</button></form>
+          <button id="rename-save" class="btn btn-primary">Save</button>
+        </div>
+      </div>
+      <form method="dialog" class="modal-backdrop"><button>close</button></form>
+    </dialog>
     <dialog id="settings" class="modal">
       <div class="modal-box max-w-md">
         <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button></form>
@@ -117,10 +121,23 @@
             <span>Vim keybindings<span class="block text-sm opacity-60">Normal/insert modes in the prompt and h/j/k/l keys in the viewer.</span></span>
             <input id="vim-toggle" type="checkbox" class="toggle toggle-primary" />
           </label></li>
+          <li><label class="flex items-center justify-between gap-4 py-3">
+            <span>Dimension units<span class="block text-sm opacity-60">Unit for dimension and measure labels.</span></span>
+            <select id="units-select" class="select select-sm w-24"><option value="mm">mm</option><option value="cm">cm</option><option value="m">m</option></select>
+          </label></li>
           <li><label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
             <span>Detailed hardware collisions<span class="block text-sm opacity-60">Exact collision shapes for screws, bearings and profiles. Slower to build and load.</span></span>
             <input id="hw-toggle" type="checkbox" class="toggle toggle-primary" />
           </label></li>
+          <li><label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
+            <span>Send printer info to the agent<span class="block text-sm opacity-60">The agent keeps printed parts within your printers' build volumes.</span></span>
+            <input id="send-printers-toggle" type="checkbox" class="toggle toggle-primary" />
+          </label></li>
+          <li class="py-3">
+            <div class="mb-2">My printers</div>
+            <input id="printer-search" type="search" class="input input-sm w-full mb-2" placeholder="Search printers" />
+            <div id="printer-list" class="max-h-60 overflow-y-auto text-sm"></div>
+          </li>
         </ul>
       </div>
       <form method="dialog" class="modal-backdrop"><button>close</button></form>
