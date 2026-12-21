@@ -239,6 +239,15 @@ BEARINGS = {
     "LM12UU": (12, 21, 30),
 }  # ID, OD, L
 
+# cup_hinge: (opening angle deg, cup depth, arm reach along Z); butt_hinge: (length, open width,
+# leaf thickness, knuckle OD, holes per leaf, hole dia). Nominal dims, check against the part in hand.
+CUP = {"110": (110, 12, 20), "165": (165, 13, 24)}
+BUTT = {
+    "50x40": (50, 40, 1.5, 6, 3, 3.5),
+    "75x50": (75, 50, 2.5, 8, 3, 4.2),
+    "100x75": (100, 75, 3, 11, 4, 5),
+}
+
 
 def pick(table: dict, name: str) -> Any:
     if name not in table:
@@ -344,6 +353,51 @@ def idler(teeth: int, bore: float) -> Any:
     return gt2(teeth, bore, 0)
 
 
+def cup_hinge(name: str = "110") -> tuple[Any, Any]:
+    """Concealed 35 mm cup hinge "110" or "165" (opening angle) as (door part, cabinet part), full overlay on a 18 mm side panel. Door part: cup centre at the origin, door inner face on z=0, the door body on +Z, the cup (OD 35, 12/13 deep) in a bore of Ø35 x 12.5/13.5 and the flange (52 along Y, 1.5 thick, screws at x=-9.5, y=+-22.5) on the face. Cabinet part: arm along -Z behind the flange and a plate on the side panel's inner face at x=-6.5 with screws 32 apart along Y, 37 from the panel front edge (panel front at z=-2). Door edge at x=-22.5 (bore centre 22.5 from the hinge-side edge, edge distance 5), hinges 80-100 from the door's top and bottom, the cup axis along Z. Joint: a hinge about an axis along Y through the door's hinge-side edge at its outer face corner (x=-22.5, z=door thickness), range [0, opening angle]."""
+    _, depth, arm = pick(CUP, name)
+    cup = cyl(35, depth + 1.5, z=-1.5) - cyl(33.4, depth + 0.5, z=-1.5)
+    flange = box(36, 52, -1.5) - cyl(33.4, -1.5)
+    for y in (-22.5, 22.5):
+        flange -= cyl(2.5, -1.5, -9.5, y)
+    plate = box(1.5, 45, 40, -5.75, 0, -59)
+    for y in (-16, 16):
+        plate -= Pos(-6.5, y, -39) * Rot(0, 90, 0) * cyl(4, 1.5)
+    return cup + flange, plate + box(11, 14, arm, -0.5, 0, -1.5 - arm)
+
+
+def butt_hinge(name: str) -> tuple[Any, Any]:
+    """Butt hinge "50x40", "75x50" or "100x75" (length x opened width) as (leaf A, leaf B), opened flat: pin axis along +Z at the origin from z=0 to the length, leaf A on -X, leaf B on +X, 5 knuckles, screw holes along Y. Joint: a hinge whose axis is the pin axis (+Z through the origin)."""
+    n, w, t, d, k, hd = pick(BUTT, name)
+    seg = n / 5
+    leaves = []
+    for s in (-1, 1):
+        mine = [i for i in range(5) if i % 2 == (s > 0)]
+        leaf = box(w / 2, t, n, s * w / 4)
+        for i in range(5):
+            leaf -= cyl(d, seg, z=i * seg)
+        for i in mine:
+            leaf += cyl(d, seg, z=i * seg)
+        for i in range(k):
+            x = s * (w + d) / 4
+            leaf -= Pos(x, t / 2, (i + 0.5) * n / k) * Rot(90, 0, 0) * cyl(hd, t)
+        leaves.append(leaf)
+    return leaves[0], leaves[1]
+
+
+def drawer_slide(length: float) -> tuple[Any, Any]:
+    """Ball-bearing full-extension drawer slide, length 250 to 600 in 50 mm steps, as (cabinet member, drawer member), closed: running along +Y from y=0 (back) to the length (front), 45 tall on z=0..45, 12.7 thick on x=0..12.7 (cabinet member x=0..6.35 against the cabinet side panel at x=0, drawer member x=6.35..12.7 against the drawer box side). Each side needs 12.7 clearance: drawer box width = opening - 25.4. Travel = length (full extension): the drawer gets a `slide` joint along +Y, range [0, length], parent = carcass. One slide per side, the other mirrored."""
+    if length not in range(250, 601, 50):
+        raise ValueError("length: 250 to 600 in steps of 50")
+    ms = []
+    for x in (0, 6.35):
+        m = box(6.35, length, 45, x + 3.175, length / 2)
+        for i in range(int((length - 32) // 32) + 1):
+            m -= Pos(x, 16 + 32 * i, 22.5) * Rot(0, 90, 0) * cyl(4, 6.35)
+        ms.append(m)
+    return ms[0], ms[1]
+
+
 HARDWARE = {
     f.__name__: f
     for f in (
@@ -357,6 +411,9 @@ HARDWARE = {
         coupler,
         pulley,
         idler,
+        cup_hinge,
+        butt_hinge,
+        drawer_slide,
     )
 }
 

@@ -160,6 +160,78 @@ async function exportModel() {
 /** @param {number} root */
 const lastOf = (root) => nodes.filter((n) => rootOf(n.id) === root).at(-1)?.id ?? root;
 
+const reportDlg = /** @type {HTMLDialogElement} */ ($("report")), reportHw = /** @type {HTMLInputElement} */ ($("report-hw"));
+/** @type {Set<string>} */ const reportOn = new Set();
+/** @type {string[]} */ let reportAll = [];
+let reportName = "";
+/** @type {() => void} */ let reportSync = () => {};
+const isHw = (/** @type {string} */ l) => l.slice(l.lastIndexOf("/") + 1).startsWith("hw_");
+/** @param {string} name */
+function openReport(name) {
+  /** @type {{ labels: string[], picked: string[] }} */
+  const d = { labels: [], picked: [] };
+  dispatchEvent(new CustomEvent("mjcad:report", { detail: d }));
+  if (!d.labels.length) return;
+  reportAll = d.labels;
+  reportName = name;
+  reportOn.clear();
+  (d.picked.length ? d.picked : d.labels.filter((l) => !isHw(l))).forEach((l) => reportOn.add(l));
+  reportHw.checked = reportAll.some((l) => isHw(l) && reportOn.has(l));
+  $("report-note").textContent = d.picked.length ? "Using the current selection" : "";
+  /** @type {Map<string, string[]>} */
+  const groups = new Map();
+  for (const l of reportAll) {
+    const g = l.slice(0, Math.max(0, l.lastIndexOf("/")));
+    groups.set(g, [...(groups.get(g) ?? []), l]);
+  }
+  /** @type {(() => void)[]} */ const syncs = [];
+  const box = (/** @type {string} */ cls, /** @type {string[]} */ ls, /** @type {string} */ text) => {
+    const row = Object.assign(document.createElement("label"), { className: cls });
+    const cb = Object.assign(document.createElement("input"), { type: "checkbox", className: "checkbox checkbox-sm" });
+    cb.onchange = () => (ls.forEach((l) => (cb.checked ? reportOn.add(l) : reportOn.delete(l))), reportSync());
+    syncs.push(() => {
+      const n = ls.filter((l) => reportOn.has(l)).length;
+      cb.checked = n === ls.length;
+      cb.indeterminate = n > 0 && n < ls.length;
+    });
+    row.append(cb, el("truncate", text));
+    return row;
+  };
+  const rows = [...groups].flatMap(([g, ls]) => [
+    ...(g ? [box("flex items-center gap-2 h-8 px-2 font-semibold cursor-pointer", ls, `${g} (${ls.length})`)] : []),
+    ...ls.map((l) => box("flex items-center gap-2 h-8 cursor-pointer " + (g ? "pl-8" : "pl-2"), [l], l.slice(l.lastIndexOf("/") + 1))),
+  ]);
+  $("report-list").replaceChildren(...rows);
+  reportSync = () => {
+    syncs.forEach((f) => f());
+    $("report-count").textContent = `${reportOn.size} bodies`;
+    /** @type {HTMLButtonElement} */ ($("report-save")).disabled = !reportOn.size;
+  };
+  reportSync();
+  reportDlg.showModal();
+}
+$("report-all").addEventListener("click", () => (reportAll.forEach((l) => (isHw(l) && !reportHw.checked ? reportOn.delete(l) : reportOn.add(l))), reportSync()));
+$("report-none").addEventListener("click", () => (reportOn.clear(), reportSync()));
+reportHw.addEventListener("change", () => (reportAll.filter(isHw).forEach((l) => (reportHw.checked ? reportOn.add(l) : reportOn.delete(l))), reportSync()));
+$("report-save").addEventListener("click", async () => {
+  const bodies = reportAll.filter((l) => reportOn.has(l));
+  const file = reportName.replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 60) || "report";
+  const path = await save({ defaultPath: file + ".pdf", filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  if (!path) return;
+  reportDlg.close();
+  pill("report", "Building report…");
+  try {
+    const r = await fetch(API + "report", { method: "POST", body: JSON.stringify({ path, bodies }) });
+    error = r.ok ? null : await r.text();
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+  pill("report", error ? null : "Report saved");
+  if (!error) setTimeout(() => pill("report", null), 1500);
+  if (error) setOpen(true);
+  render();
+});
+
 let menuKey = "";
 async function syncMenu() {
   if (!("__TAURI_INTERNALS__" in window)) return;
@@ -180,6 +252,14 @@ async function syncMenu() {
       { text: "Open Project", items: roots.map((r) => ({ text: r.text, checked: r.id === cur, action: () => go("checkout", String(lastOf(r.id)), lastOf(r.id), true) })) },
       { text: "Rename Project…", action: () => openRename(roots.find((r) => r.id === cur)?.full ?? "") },
       { text: "Export…", accelerator: "CmdOrCtrl+S", action: exportModel },
+      { text: "Export report (PDF)…", action: async () => {
+        let name = roots.find((r) => r.id === cur)?.full ?? "";
+        if (!nodes.find((n) => n.id === cur)?.name) {
+          const r = await fetch(API + "name", { method: "POST", body: JSON.stringify({ id: cur }) }).catch(() => null);
+          if (r?.ok) name = (await r.json()).name || name;
+        }
+        openReport(name);
+      } },
       sep, { item: "CloseWindow" },
     ] },
     { text: "Edit", items: [{ item: "Undo" }, { item: "Redo" }, sep, { item: "Cut" }, { item: "Copy" }, { item: "Paste" }, { item: "SelectAll" }] },
@@ -415,9 +495,9 @@ function renderPrinters() {
 printerSearch.addEventListener("input", renderPrinters);
 /** @type {[string, string[][]][]} */
 const KEYS = [
-  ["Global", [["⌘N", "New project"], ["⌘S", "Export"], ["⌘,", "Settings"], ["i /", "Focus prompt"], ["?", "This cheatsheet"]]],
+  ["Global", [["⌘N", "New project"], ["⌘S", "Export"], ["⌘,", "Settings"], ["i /", "Focus prompt"], ["fn fn", "Dictate into the prompt (macOS dictation)"], ["?", "This cheatsheet"]]],
   ["Prompt", [["Enter", "Send (queues while the agent runs)"], ["Shift+Enter", "Newline"], ["Esc", "Normal mode"], ["Esc Esc", "Leave prompt"], ["h j k l", "Move"], ["w b e", "Word motions"], ["0 ^ $", "Line start / first char / end"], ["gg G", "First / last line"], ["i a I A o O", "Enter insert mode"], ["x dd D C cc dw cw", "Delete / change"], ["u", "Undo"], ["p", "Paste"], ["Enter", "Send (normal mode)"]]],
-  ["Viewer", [["h l", "Orbit left / right"], ["j k", "Orbit down / up"], ["H J K L", "Pan"], ["+ -", "Zoom"], ["f", "Fit"], ["Esc", "Clear selection"], ["b", "Focus bodies list"], ["B", "Show / hide bodies list"], ["x", "Hide selected"], ["o", "Isolate selected"], ["s", "Section view"], ["e", "Explode view"], ["Space", "Play / pause"], ["m", "Show / hide motor speeds"], ["Click", "Drill body, face, edge, vertex"], ["Shift+Click", "Multi-select"], ["Hover", "Feature dimensions (on a selected face)"], ["Shift+Drag", "Box select"]]],
+  ["Viewer", [["h l", "Orbit left / right"], ["j k", "Orbit down / up"], ["H J K L", "Pan"], ["+ -", "Zoom"], ["f", "Fit"], ["Esc", "Clear selection"], ["b", "Focus bodies list"], ["B", "Show / hide bodies list"], ["x", "Hide selected"], ["o", "Isolate selected"], ["s", "Section view"], ["e", "Explode view"], ["g", "Joints view"], ["Space", "Play / pause"], ["r", "Reset pose"], ["m", "Show / hide motor speeds"], ["Click", "Drill body, face, edge, vertex"], ["Shift+Click", "Multi-select"], ["Hover", "Feature dimensions (on a selected face)"], ["Click feature", "Keep its dimensions (click again to release)"], ["Shift+Drag", "Box select"]]],
   ["Bodies list", [["j k", "Move"], ["Enter", "Select"], ["Shift+Enter", "Add to selection"], ["x", "Hide"], ["o", "Isolate"], ["za Space", "Collapse group"], ["Esc", "Back to viewer"]]],
 ];
 $("keys-list").append(...KEYS.map(([g, rows]) => {

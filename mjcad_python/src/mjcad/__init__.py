@@ -52,8 +52,8 @@ from OCP.TopoDS import TopoDS_Iterator
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from mjcad import parts
-from mjcad.chat import DIR, ChatError, chat
+from mjcad import parts, report
+from mjcad.chat import DIR, ChatError, chat, name_project
 from mjcad.printers import CATALOG
 
 logging.getLogger("build123d").setLevel(logging.WARNING)
@@ -734,6 +734,47 @@ async def rename(request: Request) -> Response:
     return Response(headers=CORS)
 
 
+async def autoname(root: int) -> str | None:
+    global version
+    row = db.execute(
+        "SELECT name, (SELECT prompt FROM nodes WHERE parent=?1 ORDER BY id LIMIT 1) FROM nodes WHERE id=?1 AND parent IS NULL",
+        (root,),
+    ).fetchone()
+    if row is None or row[0] is not None or not row[1]:
+        return row[0] if row else None
+    name = await name_project(row[1])
+    cur = db.execute(
+        "UPDATE nodes SET name=? WHERE id=? AND name IS NULL", (name, root)
+    )
+    db.commit()
+    if cur.rowcount:
+        version += 1
+    return db.execute("SELECT name FROM nodes WHERE id=?", (root,)).fetchone()[0]
+
+
+async def autoname_quietly(root: int) -> None:
+    try:
+        await autoname(root)
+    except Exception:
+        logging.getLogger(__name__).exception("autoname failed")
+
+
+bg_tasks: set[asyncio.Task] = set()
+
+
+@server.custom_route("/name", methods=["POST"])
+async def name_route(request: Request) -> Response:
+    if bad := forbidden(request):
+        return bad
+    try:
+        name = await autoname(int(json.loads(await request.body())["id"]))
+    except ValueError, KeyError, TypeError, ChatError:
+        name = None
+    if not name:
+        return Response(status_code=400, headers=CORS)
+    return JSONResponse({"name": name}, headers=CORS)
+
+
 @server.custom_route("/selection", methods=["POST"])
 async def set_selection(request: Request) -> Response:
     global selection
@@ -870,6 +911,9 @@ async def chat_route(request: Request) -> Response:
             part, mech, built, dirty = run.part, run.mech, run.built, False
             current = cur.lastrowid
             set_current(current)
+        t = asyncio.create_task(autoname_quietly(root))
+        bg_tasks.add(t)
+        t.add_done_callback(bg_tasks.discard)
         return JSONResponse({"reply": reply}, headers=CORS)
     except (ChatError, asyncio.CancelledError) as e:
         if isinstance(e, asyncio.CancelledError):
@@ -960,6 +1004,42 @@ async def export(request: Request) -> Response:
         await asyncio.to_thread(write)
     except (OSError, RuntimeError) as e:
         return Response(str(e), 400, CORS)
+    return Response(headers=CORS)
+
+
+@server.custom_route("/report", methods=["POST"])
+async def report_route(request: Request) -> Response:
+    if bad := forbidden(request):
+        return bad
+    try:
+        body = json.loads(await request.body())
+        path, names = body["path"], body["bodies"]
+    except ValueError, KeyError, TypeError:
+        return Response('Send {"path": "x.pdf", "bodies": [label, ...]}', 400, CORS)
+    known = labels(part)
+    if not isinstance(path, str) or not path.lower().endswith(".pdf"):
+        return Response("Use a .pdf file name", 400, CORS)
+    if not names or not isinstance(names, list):
+        return Response("Select at least one body", 400, CORS)
+    if unknown := [x for x in names if x not in known]:
+        return Response(f"Unknown bodies: {unknown}", 400, CORS)
+    root = root_of(current)
+    (name,) = db.execute("SELECT name FROM nodes WHERE id=?", (root,)).fetchone()
+    if not name:
+        row = db.execute(
+            "SELECT prompt FROM nodes WHERE parent=? ORDER BY id", (root,)
+        ).fetchone()
+        name = row[0] if row else "Empty project"
+    project = " ".join(name.split())[:80]
+    note = reporter(current)
+    try:
+        await asyncio.to_thread(
+            report.make_report, part, list(dict.fromkeys(names)), path, note, project
+        )
+    except Exception as e:  # noqa: BLE001 - any failure goes back to the user
+        return Response(str(e) or type(e).__name__, 400, CORS)
+    finally:
+        note("")
     return Response(headers=CORS)
 
 
@@ -1364,6 +1444,11 @@ def run_build123d(code: str, ctx: Context) -> str:
     bearing pockets OD+0.2; they join an extrusion only via T-nuts and screws. Every slide joint needs "range": [lo, hi]
     in mm, its real travel from the initial position (a lead screw nut stops before the screw's
     end supports), or the motor drives it off the end.
+
+    Furniture hardware: `parts.cup_hinge("110")` -> (door part, cabinet part), `parts.butt_hinge("75x50")`
+    -> (leaf, leaf) and `parts.drawer_slide(450)` -> (cabinet member, drawer member); each docstring in
+    `parts.hardware()` gives its origin, bore/clearance rules and joint axis. A door gets 2 cup hinges
+    (3 above about 900 mm), a drawer a pair of slides; label them in the group, e.g. `door_1/hw_hinge_top`.
 
     Contacts are on between all bodies (each part is decomposed into convex pieces, so
     gear teeth and cam profiles collide accurately; building takes a few seconds per

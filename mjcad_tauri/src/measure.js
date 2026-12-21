@@ -54,9 +54,9 @@ export function pickFeature(p, holes, rects, tol) {
 }
 
 /** Real dimensions of one feature in the face's (u, v) frame. rects are the non-circle cutouts only, so a hole never measures to itself.
- * Cutout: width, length, nearest plate edge per axis, nearest neighbour gap per axis. Hole: diameter, nearest plate edge per axis, nearest cutout.
- * @param {Hole | Rect} f @param {Rect[]} rects @param {[P2, P2]} R face range per axis @returns {Dim2[]} */
-export function featureDims(f, rects, R) {
+ * Cutout: width, length, nearest plate edge per axis, nearest neighbour gap per axis. Hole: diameter, nearest plate edge per axis, nearest cutout, next hole in its row and column (or the nearest hole).
+ * @param {Hole | Rect} f @param {Rect[]} rects @param {[P2, P2]} R face range per axis @param {Hole[]} [holes] all holes on the face @returns {Dim2[]} */
+export function featureDims(f, rects, R, holes = []) {
   /** @type {Dim2[]} */ const out = [];
   const seg = (/** @type {number} */ i, /** @type {number} */ a, /** @type {number} */ b, /** @type {number} */ o) => /** @type {{ p: P2, q: P2 }} */ (i ? { p: [o, a], q: [o, b] } : { p: [a, o], q: [b, o] });
   if ("c" in f) {
@@ -72,6 +72,14 @@ export function featureDims(f, rects, R) {
       if (!best || d < best.val) best = { p: f.c, q, val: d, what: "hole centre to nearest slot" };
     }
     if (best) out.push(best);
+    const others = holes.filter((h) => h !== f && Math.hypot(h.c[0] - f.c[0], h.c[1] - f.c[1]) > EPS);
+    let lined = false;
+    [0, 1].forEach((i) => {
+      const row = others.filter((h) => Math.abs(h.c[1 - i] - f.c[1 - i]) < 5e-4).sort((a, b) => Math.abs(a.c[i] - f.c[i]) - Math.abs(b.c[i] - f.c[i]))[0];
+      if (row) (lined = true), out.push({ p: f.c, q: row.c, val: Math.abs(row.c[i] - f.c[i]), what: `hole to next hole (${"uv"[i]})` });
+    });
+    const near = others.sort((a, b) => Math.hypot(a.c[0] - f.c[0], a.c[1] - f.c[1]) - Math.hypot(b.c[0] - f.c[0], b.c[1] - f.c[1]))[0];
+    if (!lined && near) out.push({ p: f.c, q: near.c, val: Math.hypot(near.c[0] - f.c[0], near.c[1] - f.c[1]), what: "hole to nearest hole" });
     return out;
   }
   R.forEach(([lo, hi], i) => {
@@ -93,6 +101,15 @@ export function featureDims(f, rects, R) {
 /** True when the unit direction d is parallel to the plane with unit normal n (within 1 degree).
  * @param {THREE.Vector3} d @param {THREE.Vector3} n */
 export const flat = (d, n) => Math.abs(d.dot(n)) < Math.sin(Math.PI / 180);
+
+/** Evenly spaced target per value: dense rank (values within 1 mm share one) mapped to mid +- span / 2.
+ * @param {number[]} v @param {number} mid @param {number} span */
+export function spread(v, mid, span) {
+  const u = [...new Set(v)].sort((a, b) => a - b), rank = new Map();
+  u.forEach((x, i) => rank.set(x, i && x - u[i - 1] < 1e-3 ? rank.get(u[i - 1]) : (rank.get(u[i - 1]) ?? -1) + 1));
+  const n = Math.max(...rank.values());
+  return v.map((x) => (n ? mid + (rank.get(x) / n - 0.5) * span : mid));
+}
 
 if (/** @type {any} */ (globalThis).process?.argv[1]?.endsWith("measure.js")) {
   const { default: assert } = await import(/** @type {string} */ ("node:assert/strict"));
@@ -130,10 +147,17 @@ if (/** @type {any} */ (globalThis).process?.argv[1]?.endsWith("measure.js")) {
   assert.equal(hd.length, 4); nr(hd[0].val, 0.0034); nr(hd[1].val, 0.01); nr(hd[2].val, 0.01);
   nr(hd[3].val, Math.hypot(0.02, 0.01));
   assert.equal(featureDims(h, [], R).length, 3);
+  const h2 = { c: /** @type {P2} */ ([h.c[0] + 0.032, h.c[1]]), r: h.r }, h3 = { c: /** @type {P2} */ ([h.c[0] + 0.01, h.c[1] + 0.02]), r: h.r };
+  assert.ok(featureDims(h, [], R, [h, h2]).some((d) => d.what === "hole to next hole (u)" && Math.abs(d.val - 0.032) < 1e-9));
+  assert.ok(featureDims(h, [], R, [h, h3]).some((d) => d.what === "hole to nearest hole" && Math.abs(d.val - Math.hypot(0.01, 0.02)) < 1e-9));
   assert.ok(!featureDims(h, [], R).some((d) => Math.abs(d.val - 0.0017) < 1e-9));
   // hover hit test: inside a slot, near a hole rim, plain area
   assert.equal(pickFeature([0.032, 0.03], [h], rs, 0.002), rs[0]);
   assert.equal(pickFeature([0.0115, 0.05], [h], rs, 0.002), h);
   assert.equal(pickFeature([0.07, 0.01], [h], rs, 0.002), undefined);
+  // stacked shelves 20 mm apart near the middle separate; equal coordinates stay together
+  const sp = spread([0, 0.5, 0.51, 0.5005, 1], 0.5, 1);
+  nr(sp[0], 0); nr(sp[4], 1); nr(sp[1], 1 / 3);
+  assert.ok(sp[2] - sp[1] > 0.1 && sp[3] === sp[1] && spread([3, 3], 3, 1)[0] === 3);
   console.log("measure ok");
 }

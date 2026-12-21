@@ -99,6 +99,9 @@ PROMPT = (
     "screw's hinge by a joint constraint with ratio = lead/(2*pi)*0.001, a belt carriage with ratio = PD/2*0.001 "
     "(the slide is in metres there, the lead in mm). Printed parts need clearance: rod holes d+0.3, bearing "
     "pockets OD+0.2; extrusion slots hold printed parts only via T-nuts and screws. "
+    "Furniture: parts.cup_hinge (door + cabinet part; door hinges about the hinge-side edge at its outer face, bore Ø35 in the door), "
+    "parts.butt_hinge (hinge axis = pin axis), parts.drawer_slide (drawer slides along the slide, range [0, length], box width = opening - 25.4). "
+    "Doors get 2 cup hinges (3 above about 900 mm tall), drawers a pair of slides, labelled hw_ in the door's or drawer's group (door_1/hw_hinge_top). "
     "Give every slide joint a range = its real travel (a nut stops before the screw's end supports). "
     "A lead screw turns 8 mm per turn, so give its motor about 20 rad/s or the carriage barely moves. "
     "Group related bodies with a `group/` prefix in the label, e.g. `frame/hw_post_1`, `x_axis/carriage`; "
@@ -176,3 +179,33 @@ async def chat(
     except ClaudeSDKError as e:
         raise ChatError(str(e)) from e
     raise ChatError("no result from agent")
+
+
+NAME_PROMPT = (
+    "Reply with only a 2-5 word title for this CAD project, in the language of "
+    "the request, no quotes or punctuation at the end"
+)
+
+
+async def name_project(text: str) -> str:
+    options = ClaudeAgentOptions(
+        tools=[],
+        allowed_tools=[],
+        max_turns=1,
+        system_prompt=NAME_PROMPT,
+        cwd=DIR,
+    )
+    out = []
+    try:
+        async for m in query(prompt=text[:1000], options=options):
+            if isinstance(m, AssistantMessage):
+                out += [b.text for b in m.content if isinstance(b, TextBlock)]
+            elif isinstance(m, ResultMessage):
+                break
+    except ClaudeSDKError as e:
+        raise ChatError(str(e)) from e
+    lines = "".join(out).strip().strip("\"'`“”‘’«»").splitlines()
+    name = lines[0].strip().strip("\"'`“”‘’«»").rstrip(".。 ")[:60] if lines else ""
+    if not name:
+        raise ChatError("empty name")
+    return name
