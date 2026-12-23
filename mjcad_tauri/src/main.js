@@ -180,7 +180,7 @@ function selectBody(label, multi) {
 }
 /** @param {Pick} s */
 const ownerBody = (s) => s.type === "face" ? topo.faces[s.index].body : s.type === "edge" ? topo.edges[s.index].body : s.type === "vertex" ? topo.verts[s.index].body : -1;
-addEventListener("mjcad:report", (e) => {
+addEventListener("mjcad:bodies", (e) => {
   const d = /** @type {CustomEvent} */ (e).detail;
   d.labels = list.map((b) => b.label);
   d.picked = selection.filter((s) => s.type === "body").map((s) => s.label);

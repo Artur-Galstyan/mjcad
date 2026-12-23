@@ -103,18 +103,19 @@
         </div>
       </div>
     </div>
-    <dialog id="keys" class="modal">
+    <dialog id="keys" class="modal" aria-labelledby="keys-title">
       <div class="modal-box max-w-5xl">
         <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button></form>
-        <h2 class="font-semibold text-lg mb-3">Keyboard shortcuts</h2>
+        <h2 id="keys-title" class="font-semibold text-lg mb-3">Keyboard shortcuts</h2>
         <div id="keys-list" class="grid gap-x-8 gap-y-4 md:grid-cols-2 xl:grid-cols-3"></div>
       </div>
       <form method="dialog" class="modal-backdrop"><button>close</button></form>
     </dialog>
-    <dialog id="rename" class="modal">
+    <dialog id="rename" class="modal" aria-labelledby="rename-title">
       <div class="modal-box max-w-sm">
-        <h2 class="font-semibold text-lg mb-3">Rename project</h2>
-        <input id="rename-input" class="input w-full" />
+        <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button></form>
+        <h2 id="rename-title" class="font-semibold text-lg mb-3">Rename project</h2>
+        <input id="rename-input" class="input w-full" aria-labelledby="rename-title" />
         <div class="modal-action">
           <form method="dialog"><button class="btn btn-ghost">Cancel</button></form>
           <button id="rename-save" class="btn btn-primary">Save</button>
@@ -122,52 +123,110 @@
       </div>
       <form method="dialog" class="modal-backdrop"><button>close</button></form>
     </dialog>
-    <dialog id="report" class="modal">
+    <dialog id="export" class="modal" aria-labelledby="export-title">
       <div class="modal-box max-w-md">
         <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button></form>
-        <h2 class="font-semibold text-lg mb-1">Export report</h2>
-        <div id="report-note" class="text-xs opacity-60 mb-2 h-4"></div>
-        <div class="flex items-center gap-2 mb-2">
-          <button id="report-all" class="btn btn-ghost btn-xs">All</button>
-          <button id="report-none" class="btn btn-ghost btn-xs">None</button>
-          <label class="label cursor-pointer gap-2 text-xs"><input id="report-hw" type="checkbox" class="toggle toggle-xs" />Include hardware (hw_)</label>
-          <span id="report-count" class="ml-auto text-xs opacity-60"></span>
+        <h2 id="export-title" class="font-semibold text-lg mb-3">Export</h2>
+        <div id="export-error" role="alert" class="alert alert-error alert-soft mb-3 text-sm whitespace-pre-wrap empty:hidden"></div>
+        <fieldset class="join">
+          <legend class="sr-only">Format</legend>
+          <input type="radio" name="export-format" value="3mf" class="btn btn-sm join-item" aria-label="3MF" checked />
+          <input type="radio" name="export-format" value="step" class="btn btn-sm join-item" aria-label="STEP" />
+          <input type="radio" name="export-format" value="stl" class="btn btn-sm join-item" aria-label="STL" />
+          <input type="radio" name="export-format" value="pdf" class="btn btn-sm join-item" aria-label="PDF report" />
+        </fieldset>
+        <div id="export-hint" class="text-sm opacity-60 mt-2"></div>
+        <div id="export-bodies" class="mt-4">
+          <div id="export-note" class="text-xs opacity-60 mb-2 empty:hidden"></div>
+          <div class="flex items-center gap-2 mb-2">
+            <button id="export-all" type="button" class="btn btn-ghost btn-xs">All</button>
+            <button id="export-none" type="button" class="btn btn-ghost btn-xs">None</button>
+            <label class="label cursor-pointer gap-2 text-xs"><input id="export-hw" type="checkbox" class="toggle toggle-xs" />Include hardware</label>
+            <span id="export-count" class="ml-auto text-xs opacity-60"></span>
+          </div>
+          <div id="export-list" class="max-h-[min(20rem,35vh)] overflow-y-auto flex flex-col"></div>
         </div>
-        <div id="report-list" class="max-h-80 overflow-y-auto flex flex-col"></div>
         <div class="modal-action">
           <form method="dialog"><button class="btn btn-ghost">Cancel</button></form>
-          <button id="report-save" class="btn btn-primary">Export…</button>
+          <button id="export-save" class="btn btn-primary" autofocus>Export…</button>
         </div>
       </div>
       <form method="dialog" class="modal-backdrop"><button>close</button></form>
     </dialog>
-    <dialog id="settings" class="modal">
-      <div class="modal-box max-w-md">
+    <dialog id="settings" class="modal" aria-labelledby="settings-title">
+      <div class="modal-box max-w-3xl h-[min(34rem,calc(100vh-4rem))] flex flex-col overflow-hidden">
         <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button></form>
-        <h2 class="font-semibold text-lg mb-2">Settings</h2>
-        <ul class="divide-y divide-base-300">
-          <li><label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
-            <span>Vim keybindings<span class="block text-sm opacity-60">Normal/insert modes in the prompt and h/j/k/l keys in the viewer.</span></span>
-            <input id="vim-toggle" type="checkbox" class="toggle toggle-primary" />
-          </label></li>
-          <li><label class="flex items-center justify-between gap-4 py-3">
-            <span>Dimension units<span class="block text-sm opacity-60">Unit for dimension and measure labels.</span></span>
-            <select id="units-select" class="select select-sm w-24"><option value="mm">mm</option><option value="cm">cm</option><option value="m">m</option></select>
-          </label></li>
-          <li><label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
-            <span>Detailed hardware collisions<span class="block text-sm opacity-60">Exact collision shapes for screws, bearings and profiles. Slower to build and load.</span></span>
-            <input id="hw-toggle" type="checkbox" class="toggle toggle-primary" />
-          </label></li>
-          <li><label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
-            <span>Send printer info to the agent<span class="block text-sm opacity-60">The agent keeps printed parts within your printers' build volumes.</span></span>
-            <input id="send-printers-toggle" type="checkbox" class="toggle toggle-primary" />
-          </label></li>
-          <li class="py-3">
-            <div class="mb-2">My printers</div>
-            <input id="printer-search" type="search" class="input input-sm w-full mb-2" placeholder="Search printers" />
-            <div id="printer-list" class="max-h-60 overflow-y-auto text-sm"></div>
-          </li>
-        </ul>
+        <h2 id="settings-title" class="font-semibold text-lg mb-3">Settings</h2>
+        <div id="settings-error" role="alert" class="alert alert-error alert-soft mb-3 text-sm empty:hidden"></div>
+        <div class="flex flex-1 min-h-0 gap-4">
+          <nav aria-label="Settings sections" class="w-32 shrink-0">
+            <ul class="menu w-full p-0">
+              <li><button type="button" autofocus aria-controls="settings-general" aria-current="true" class="menu-active">General</button></li>
+              <li><button type="button" aria-controls="settings-ai" aria-current="false">AI</button></li>
+              <li><button type="button" aria-controls="settings-printing" aria-current="false">Printing</button></li>
+              <li><button type="button" aria-controls="settings-simulation" aria-current="false">Simulation</button></li>
+            </ul>
+          </nav>
+          <div class="flex-1 min-w-0 overflow-y-auto px-1">
+            <section id="settings-general">
+              <h3 class="font-semibold">General</h3>
+              <label class="flex items-center justify-between gap-4 py-3">
+                <span>Dimension units<span class="block text-sm opacity-60">For dimension and measure labels.</span></span>
+                <select id="units-select" class="select select-sm w-72 shrink-0"><option value="mm">mm</option><option value="cm">cm</option><option value="m">m</option></select>
+              </label>
+              <label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
+                <span>Vim keybindings<span class="block text-sm opacity-60">Normal and insert modes in the prompt, h j k l in the viewer.</span></span>
+                <input id="vim-toggle" type="checkbox" class="toggle toggle-primary shrink-0" />
+              </label>
+            </section>
+            <section id="settings-ai" class="inert:opacity-50" data-backend hidden>
+              <h3 class="font-semibold">AI</h3>
+              <label class="flex items-center justify-between gap-4 py-3">
+                <span>Provider<span class="block text-sm opacity-60">Answers your prompts and names projects.</span></span>
+                <select id="provider-select" class="select select-sm w-72 shrink-0">
+                  <option value="claude">Claude</option>
+                  <option value="google">Google Gemini</option>
+                </select>
+              </label>
+              <div id="google-settings" class="hidden">
+                <div class="flex items-center justify-between gap-4 py-3">
+                  <div class="min-w-0"><label for="google-key-input">API key</label><div id="google-key-status" role="status" class="text-sm opacity-60 break-words"></div></div>
+                  <div class="flex gap-2 w-72 shrink-0">
+                    <input id="google-key-input" type="password" class="input input-sm flex-1 min-w-0" placeholder="Paste Gemini API key" autocomplete="off" />
+                    <button id="google-key-save" type="button" class="btn btn-sm btn-primary">Save</button>
+                    <button id="google-key-clear" type="button" class="btn btn-sm btn-ghost hidden">Clear</button>
+                  </div>
+                </div>
+                <div class="flex items-center justify-between gap-4 py-3">
+                  <div><label for="google-model-select">Model</label><div class="text-sm opacity-60">The Gemini model to use.</div></div>
+                  <div class="flex gap-2 w-72 shrink-0">
+                    <select id="google-model-select" class="select select-sm flex-1 min-w-0"></select>
+                    <button id="google-models-refresh" type="button" class="btn btn-sm btn-ghost btn-square" aria-label="Refresh models" title="Refresh models">↻</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+            <section id="settings-printing" class="h-full flex flex-col inert:opacity-50" data-backend hidden>
+              <h3 class="font-semibold">Printing</h3>
+              <label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
+                <span>Use my printers as design limits<span class="block text-sm opacity-60">The AI keeps printed parts small enough to fit the printers you tick below.</span></span>
+                <input id="send-printers-toggle" type="checkbox" class="toggle toggle-primary shrink-0" />
+              </label>
+              <div class="flex items-center justify-between gap-4 py-3">
+                <div><label for="printer-search">My printers</label><div class="text-sm opacity-60">Tick the printers you own.</div></div>
+                <input id="printer-search" type="search" class="input input-sm w-72 shrink-0" placeholder="Search printers" />
+              </div>
+              <div id="printer-list" class="flex-1 min-h-32 overflow-y-auto text-sm"></div>
+            </section>
+            <section id="settings-simulation" class="inert:opacity-50" data-backend hidden>
+              <h3 class="font-semibold">Simulation</h3>
+              <label class="flex items-center justify-between gap-4 py-3 cursor-pointer">
+                <span>Detailed hardware collisions<span class="block text-sm opacity-60">Exact collision shapes for screws, bearings and profiles. Slower to build and load.</span></span>
+                <input id="hw-toggle" type="checkbox" class="toggle toggle-primary shrink-0" />
+              </label>
+            </section>
+          </div>
+        </div>
       </div>
       <form method="dialog" class="modal-backdrop"><button>close</button></form>
     </dialog>

@@ -22,6 +22,8 @@ from OCP.TopAbs import TopAbs_EDGE, TopAbs_Orientation
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS
 
+from mjcad.cad import is_hw
+
 EPS = 0.05
 SCALES = (10, 5, 2, 1, 0.5, 0.4, 0.2, 0.1, 0.05, 0.04, 0.02, 0.01, 0.005, 0.002)
 # view (axis, sign) -> (horizontal axis, horizontal flip, vertical axis); viewer sits at sign * axis
@@ -50,10 +52,6 @@ def n(x: float) -> str:
 
 def txt(s: str) -> str:
     return s.encode("latin-1", "replace").decode("latin-1")
-
-
-def is_hw(label: str) -> bool:
-    return label.rsplit("/", 1)[-1].startswith("hw_")
 
 
 @dataclass
@@ -1124,20 +1122,18 @@ class Locator:
 
 
 def make_report(
-    part: build123d.Shape,
-    labels: list[str],
+    shapes: dict[str, build123d.Shape],
     path: str,
     note: Callable[[str], None],
     project: str = "",
 ) -> None:
-    kids = {c.label: c for c in part.children}
-    order = sorted(labels, key=lambda lb: (lb.rpartition("/")[0], lb))
+    order = sorted(shapes, key=lambda lb: (lb.rpartition("/")[0], lb))
     note("Report: overview")
     bodies = []
     for i, lb in enumerate(order, 1):
         hw = is_hw(lb)
-        local, size = frame(kids[lb], hw)
-        b = Body(i, lb, kids[lb], local, size, hw)
+        local, size = frame(shapes[lb], hw)
+        b = Body(i, lb, shapes[lb], local, size, hw)
         features(b)
         bodies.append(b)
     pdf = PDF(orientation="L", unit="mm", format="A4")

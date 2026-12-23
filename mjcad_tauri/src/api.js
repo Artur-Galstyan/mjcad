@@ -17,7 +17,7 @@ export async function fetchRetry(path, read) {
   }
 }
 
-const pills = { export: "", report: "", progress: "", load: "", open: "" };
+const pills = { progress: "", export: "", load: "", open: "" };
 
 /**
  * Shows the highest-priority pending text in the #loading pill; null or "" clears one.

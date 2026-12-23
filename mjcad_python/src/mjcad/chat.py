@@ -1,7 +1,10 @@
-from collections.abc import AsyncIterator, Callable
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-# TODO: allow other providers later
+import httpx2
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -18,6 +21,42 @@ class ChatError(Exception):
 
 
 DIR = Path.home() / ".mjcad"
+GOOGLE_API = "https://generativelanguage.googleapis.com/v1beta"
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+DEFAULT_GOOGLE_MODEL = "gemini-4-carbon"
+DEFAULT_GOOGLE_MODELS = [
+    {"id": "gemini-4-carbon", "name": "Gemini Carbon"},
+    {"id": "gemini-4-neon", "name": "Gemini Neon"},
+    {"id": "gemini-helium", "name": "Gemini Helium"},
+    {"id": "gemini-4-hydrogen", "name": "Gemini Hydrogen"},
+    {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
+    {"id": "gemini-3.6-flash", "name": "Gemini 3.6 Flash"},
+    {"id": "gemini-3.1-pro-preview", "name": "Gemini 3.1 Pro"},
+    {"id": "gemini-3-flash-preview", "name": "Gemini 3 Flash"},
+]
+MAX_GOOGLE_TURNS = 40
+_EXCLUDED_MODEL_TAGS = (
+    "tts",
+    "image",
+    "nano-banana",
+    "transcribe",
+    "embedding",
+    "live",
+    "omni",
+    "decision",
+    "robotics",
+    "aqa",
+    "computer-use",
+)
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    provider: str = "claude"
+    google_api_key: str = ""
+    google_model: str = DEFAULT_GOOGLE_MODEL
+
+
 TOOLS = [
     f"mcp__mjcad__{t}"
     for t in (
@@ -37,10 +76,12 @@ STATUS = {
     "check_print": "Checking printability…",
     "standard_parts": "Looking up standard parts…",
 }
-PROMPT = (
+CLAUDE_TOOLS_PREFIX = (
     f"Your tools are {', '.join(TOOLS)}; this prompt calls them by short names (run_build123d, ...). "
     "If a call fails with 'No such tool', retry with the full mcp__mjcad__ name; "
     "never tell the user the tools are unavailable without retrying. "
+)
+PROMPT = (
     "You are a CAD assistant inside mjcad. Change the model only by calling run_build123d "
     "with build123d code. Units are mm, Z is up. When the user says this/these/selected, "
     "call get_selection first. After a visible change, call get_view once to check the result; "
@@ -122,6 +163,304 @@ PROMPT = (
 )
 
 
+def _redact(text: str, secret: str) -> str:
+    return text.replace(secret, "[redacted]") if secret else text
+
+
+def _google_error_message(resp: httpx2.Response, api_key: str) -> str:
+    msg = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "")
+            elif err:
+                msg = str(err)
+    except ValueError:
+        pass
+    if not msg:
+        msg = resp.text.strip()[:300]
+    msg = _redact(msg, api_key)
+    return (
+        f"Google API error ({resp.status_code}): {msg}"
+        if msg
+        else f"Google API error ({resp.status_code})"
+    )
+
+
+async def _google_json(
+    client: httpx2.AsyncClient,
+    method: str,
+    url: str,
+    api_key: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    try:
+        resp = await client.request(
+            method, url, headers={"x-goog-api-key": api_key}, **kwargs
+        )
+    except httpx2.HTTPError as e:
+        raise ChatError(f"Google API request failed: {_redact(str(e), api_key)}") from e
+    if resp.status_code >= 400:
+        raise ChatError(_google_error_message(resp, api_key))
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise ChatError("Invalid JSON response from Google API.") from e
+    if not isinstance(data, dict):
+        raise ChatError("Invalid JSON response from Google API.")
+    return data
+
+
+async def list_google_models(
+    api_key: str, *, transport: httpx2.AsyncBaseTransport | None = None
+) -> list[dict[str, str]]:
+    api_key = api_key.strip()
+    if not api_key:
+        raise ChatError("Google AI API key is not set.")
+    seen: dict[str, str] = {}
+    token = ""
+    async with httpx2.AsyncClient(
+        timeout=httpx2.Timeout(20.0, connect=10.0), transport=transport
+    ) as client:
+        for _ in range(5):
+            params: dict[str, Any] = {"pageSize": 100}
+            if token:
+                params["pageToken"] = token
+            data = await _google_json(
+                client, "GET", f"{GOOGLE_API}/models", api_key, params=params
+            )
+            for m in data.get("models") or ():
+                if not isinstance(m, dict):
+                    continue
+                methods = m.get("supportedGenerationMethods")
+                if not isinstance(methods, list) or "generateContent" not in methods:
+                    continue
+                mid = str(m.get("name", "")).removeprefix("models/")
+                if not mid.startswith("gemini-") or not MODEL_ID_RE.fullmatch(mid):
+                    continue
+                low = mid.lower()
+                if any(tag in low for tag in _EXCLUDED_MODEL_TAGS):
+                    continue
+                seen.setdefault(mid, (m.get("displayName") or "").strip() or mid)
+            token = data.get("nextPageToken") or ""
+            if not token:
+                break
+    pref = [m["id"] for m in DEFAULT_GOOGLE_MODELS]
+    pref_set = set(pref)
+    return [{"id": mid, "name": seen[mid]} for mid in pref if mid in seen] + [
+        {"id": mid, "name": seen[mid]}
+        for mid in sorted(seen, reverse=True)
+        if mid not in pref_set
+    ]
+
+
+def _google_schema(s: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    t = s.get("type")
+    if isinstance(t, list):
+        non_null = [x for x in t if x != "null"]
+        t = non_null[0] if non_null else None
+    elif t is None and isinstance(s.get("anyOf"), list):
+        for branch in s["anyOf"]:
+            if isinstance(branch, dict) and branch.get("type") != "null":
+                out = _google_schema(branch)
+                break
+    if isinstance(t, str):
+        out["type"] = t.upper()
+    if s.get("description") is not None:
+        out["description"] = s["description"]
+    if "enum" in s:
+        out["enum"] = s["enum"]
+    if isinstance(s.get("items"), dict):
+        out["items"] = _google_schema(s["items"])
+    if isinstance(s.get("properties"), dict):
+        out["properties"] = {
+            k: _google_schema(v)
+            for k, v in s["properties"].items()
+            if isinstance(v, dict)
+        }
+    if s.get("required"):
+        out["required"] = list(s["required"])
+    return out
+
+
+def _google_declarations(tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    decls = []
+    for t in tool_defs:
+        d: dict[str, Any] = {
+            "name": t["name"],
+            "description": t.get("description") or "",
+        }
+        schema = t.get("input_schema")
+        if isinstance(schema, dict) and schema.get("properties"):
+            params = _google_schema(schema)
+            params.setdefault("type", "OBJECT")
+            d["parameters"] = params
+        decls.append(d)
+    return decls
+
+
+def _google_history(
+    history: list[tuple[str, str, str | None]],
+) -> list[dict[str, Any]]:
+    code_idxs = {i for i, (_, _, c) in enumerate(history) if c and c.strip()}
+    if len(code_idxs) > 3:
+        code_idxs = set(sorted(code_idxs)[-3:])
+    contents: list[dict[str, Any]] = []
+    for i, (prompt, reply, code) in enumerate(history):
+        user_text = prompt if prompt.strip() else "(image)"
+        model_text = reply if reply.strip() else "(completed)"
+        if i in code_idxs and code:
+            snippet = code[-12000:]
+            model_text += (
+                f"\n\n[build123d code from this turn:\n```python\n{snippet}\n```]"
+            )
+        contents.append({"role": "user", "parts": [{"text": user_text}]})
+        contents.append({"role": "model", "parts": [{"text": model_text}]})
+    return contents
+
+
+def _claude_history_prefix(history: list[tuple[str, str, str | None]]) -> str:
+    latest_code = ""
+    for _, _, c in history:
+        if c and c.strip():
+            latest_code = c
+    lines = []
+    for prompt, reply, _ in history[-20:]:
+        lines.append(f"User: {(prompt.strip() or '(image)')[:500]}")
+        lines.append(f"Assistant: {(reply.strip() or '(completed)')[:500]}")
+    if latest_code:
+        lines.append(f"Latest build123d code:\n```python\n{latest_code[-12000:]}\n```")
+    return "[Previous conversation in this project:\n" + "\n".join(lines) + "]\n\n"
+
+
+def _validate_google_config(config: ProviderConfig) -> tuple[str, str]:
+    api_key = config.google_api_key.strip()
+    if not api_key:
+        raise ChatError("Google AI API key is not set. Add it in Settings.")
+    model = config.google_model
+    if not MODEL_ID_RE.fullmatch(model):
+        raise ChatError("Invalid Google model name.")
+    return api_key, model
+
+
+async def _chat_google(
+    message: str,
+    images: list[tuple[str, str]],
+    on_status: Callable[[str], None],
+    system: str,
+    config: ProviderConfig,
+    history: list[tuple[str, str, str | None]],
+    tool_defs: list[dict[str, Any]],
+    call_tool: Callable[
+        [str, dict[str, Any]], Awaitable[tuple[str, list[tuple[str, str]], bool]]
+    ]
+    | None,
+    transport: httpx2.AsyncBaseTransport | None,
+) -> tuple[str, None]:
+    api_key, model = _validate_google_config(config)
+    if call_tool is None:
+        raise ChatError("Tool runner is not configured.")
+    decls = _google_declarations(tool_defs)
+    contents = _google_history(history)
+    user_parts: list[dict[str, Any]] = [
+        {"inlineData": {"mimeType": t, "data": d}} for t, d in images
+    ]
+    if message or not user_parts:
+        user_parts.append({"text": message or "(empty)"})
+    contents.append({"role": "user", "parts": user_parts})
+    url = f"{GOOGLE_API}/models/{model}:generateContent"
+    text: list[str] = []
+    async with httpx2.AsyncClient(
+        timeout=httpx2.Timeout(300.0, connect=15.0), transport=transport
+    ) as client:
+        for turn in range(MAX_GOOGLE_TURNS):
+            if turn == 0:
+                on_status("Thinking…")
+            payload: dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": PROMPT + system}]},
+                "contents": contents,
+            }
+            if decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
+            data = await _google_json(client, "POST", url, api_key, json=payload)
+            cands = data.get("candidates") or []
+            if not cands:
+                block = (data.get("promptFeedback") or {}).get("blockReason")
+                raise ChatError(
+                    f"Google API blocked the prompt ({block})."
+                    if block
+                    else "Empty response from Google API."
+                )
+            cand = cands[0]
+            content = cand.get("content")
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if not parts:
+                if text:
+                    return "\n".join(text), None
+                raise ChatError(
+                    f"Empty response from Google API ({cand.get('finishReason', 'unknown')})"
+                )
+            # Append verbatim to preserve thoughtSignature and thought metadata across turns.
+            contents.append({"role": "model", **content})
+            for p in parts:
+                if "text" in p and not p.get("thought"):
+                    t = p["text"]
+                    if t:
+                        text.append(t)
+                        line = t.strip().split("\n")[0]
+                        if line:
+                            on_status(line[:80])
+            calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            if not calls:
+                if not text:
+                    raise ChatError(
+                        f"Google API returned no reply ({cand.get('finishReason', 'unknown')})"
+                    )
+                return "\n".join(text), None
+            resp_parts: list[dict[str, Any]] = []
+            extra_parts: list[dict[str, Any]] = []
+            for fc in calls:
+                name = fc.get("name", "")
+                args = fc.get("args") or {}
+                call_id = fc.get("id")
+                on_status(STATUS.get(name, f"Running {name}…"))
+                out_text, out_images, is_err = await call_tool(name, args)
+                fr: dict[str, Any] = {
+                    "name": name,
+                    "response": (
+                        {"error": out_text or "Tool call failed"}
+                        if is_err
+                        else {
+                            "result": out_text
+                            or ("Screenshot attached." if out_images else "ok")
+                        }
+                    ),
+                }
+                if call_id is not None:
+                    fr["id"] = call_id
+                if out_images:
+                    img_parts = [
+                        {"inlineData": {"mimeType": m, "data": d}}
+                        for m, d in out_images
+                    ]
+                    if model.startswith("gemini-2."):
+                        extra_parts.extend(img_parts)
+                    else:
+                        fr["parts"] = img_parts
+                resp_parts.append({"functionResponse": fr})
+            contents.append({"role": "user", "parts": resp_parts + extra_parts})
+            on_status("Thinking…")
+    if text:
+        return (
+            "\n".join(text) + "\n\n(Stopped after reaching maximum tool turns.)",
+            None,
+        )
+    raise ChatError("Reached maximum tool turns without a final reply.")
+
+
 async def chat(
     message: str,
     images: list[tuple[str, str]],
@@ -129,7 +468,33 @@ async def chat(
     on_status: Callable[[str], None],
     run_id: str,
     system: str,
-) -> tuple[str, str]:
+    *,
+    config: ProviderConfig | None = None,
+    history: list[tuple[str, str, str | None]] | None = None,
+    tool_defs: list[dict[str, Any]] | None = None,
+    call_tool: Callable[
+        [str, dict[str, Any]], Awaitable[tuple[str, list[tuple[str, str]], bool]]
+    ]
+    | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> tuple[str, str | None]:
+    cfg = config or ProviderConfig()
+    if cfg.provider == "google":
+        return await _chat_google(
+            message,
+            images,
+            on_status,
+            system,
+            cfg,
+            history or [],
+            tool_defs or [],
+            call_tool,
+            transport,
+        )
+    if cfg.provider != "claude":
+        raise ChatError(f"Unknown provider: {cfg.provider}")
+    if session is None and history:
+        message = _claude_history_prefix(history) + message
     options = ClaudeAgentOptions(
         mcp_servers={
             "mjcad": {"type": "http", "url": f"http://127.0.0.1:8765/mcp/{run_id}"}
@@ -138,7 +503,7 @@ async def chat(
         tools=[],
         allowed_tools=TOOLS,
         permission_mode="dontAsk",
-        system_prompt=PROMPT + system,
+        system_prompt=CLAUDE_TOOLS_PREFIX + PROMPT + system,
         cwd=DIR,
         max_buffer_size=32 * 1024 * 1024,
         resume=session,
@@ -187,23 +552,46 @@ NAME_PROMPT = (
 )
 
 
-async def name_project(text: str) -> str:
-    options = ClaudeAgentOptions(
-        tools=[],
-        allowed_tools=[],
-        max_turns=1,
-        system_prompt=NAME_PROMPT,
-        cwd=DIR,
-    )
-    out = []
-    try:
-        async for m in query(prompt=text[:1000], options=options):
-            if isinstance(m, AssistantMessage):
-                out += [b.text for b in m.content if isinstance(b, TextBlock)]
-            elif isinstance(m, ResultMessage):
-                break
-    except ClaudeSDKError as e:
-        raise ChatError(str(e)) from e
+async def name_project(
+    text: str,
+    *,
+    config: ProviderConfig | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> str:
+    cfg = config or ProviderConfig()
+    out: list[str] = []
+    if cfg.provider == "google":
+        api_key, model = _validate_google_config(cfg)
+        url = f"{GOOGLE_API}/models/{model}:generateContent"
+        payload = {
+            "systemInstruction": {"parts": [{"text": NAME_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": text[:1000]}]}],
+        }
+        async with httpx2.AsyncClient(
+            timeout=httpx2.Timeout(60.0, connect=10.0), transport=transport
+        ) as client:
+            data = await _google_json(client, "POST", url, api_key, json=payload)
+        cands = data.get("candidates") or []
+        parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+        out = [p["text"] for p in parts if "text" in p and not p.get("thought")]
+    elif cfg.provider == "claude":
+        options = ClaudeAgentOptions(
+            tools=[],
+            allowed_tools=[],
+            max_turns=1,
+            system_prompt=NAME_PROMPT,
+            cwd=DIR,
+        )
+        try:
+            async for m in query(prompt=text[:1000], options=options):
+                if isinstance(m, AssistantMessage):
+                    out += [b.text for b in m.content if isinstance(b, TextBlock)]
+                elif isinstance(m, ResultMessage):
+                    break
+        except ClaudeSDKError as e:
+            raise ChatError(str(e)) from e
+    else:
+        raise ChatError(f"Unknown provider: {cfg.provider}")
     lines = "".join(out).strip().strip("\"'`“”‘’«»").splitlines()
     name = lines[0].strip().strip("\"'`“”‘’«»").rstrip(".。 ")[:60] if lines else ""
     if not name:
